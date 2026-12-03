@@ -577,19 +577,13 @@
         ])
       ]));
 
-      addItem('stats', 'conversation outline turn stats 对话 轮次目录 底栏统计', h('div', { className: 'cb-setting-row' }, [
+      addItem('stats', 'turn stats footer 对话 底栏统计', h('div', { className: 'cb-setting-row' }, [
         h('div', {}, [
-          h('div', { className: 'cb-setting-title', text: uiText(lang, '对话目录与底栏统计', 'Turn Outline & Footer Stats') }),
-          h('div', { className: 'cb-setting-desc', text: uiText(lang, '在对话右侧显示悬浮轮次导航目录，并在底部展示精简统计胶囊', 'Floating right-edge turn outline rail and bottom turn telemetry pill') })
+          h('div', { className: 'cb-setting-title', text: uiText(lang, '底栏统计', 'Turn Stats') }),
+          h('div', { className: 'cb-setting-desc', text: uiText(lang, '在会话末尾显示用量和速度', 'Show usage and generation speed at the end of the conversation') })
         ]),
         h('div', { className: 'cb-control-group' }, [
-          mkSwatches([
-            { value: 'outline', label: uiText(lang, '轮次目录', 'Outline'), active: s.conversationOutline, chip: true },
-            { value: 'turnStats', label: uiText(lang, '底栏统计', 'Turn stats'), active: s.turnStatsFooter, chip: true }
-          ], '', function (v) {
-            if (v === 'outline') applyPatch({ conversationOutline: !s.conversationOutline });
-            if (v === 'turnStats') applyPatch({ turnStatsFooter: !s.turnStatsFooter });
-          })
+          mkSwitch(s.turnStatsFooter, function (v) { applyPatch({ turnStatsFooter: v }); })
         ])
       ]));
 

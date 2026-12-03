@@ -204,7 +204,6 @@
         sidebarMonitorGroup: true,
         sidebarUnreadSection: true,
         taskbarUnreadBadge: true,
-        conversationOutline: true,
         turnStatsFooter: true,
         uiFontFamily: '',
         codeFontFamily: '',
@@ -253,7 +252,6 @@
 
     var effects = CB.createComposerEffectsController();
     var popovers = CB.createPopoverManager();
-    var outline = CB.createOutlineController ? CB.createOutlineController() : { sync: function () {}, dispose: function () {} };
 
     var strip = document.createElement('div');
     strip.className = 'cb-composer-strip';
@@ -1039,7 +1037,6 @@
         if (CB.syncTaskbarBadge) CB.syncTaskbarBadge(0, false);
         if (CB.applyFontStyles) CB.applyFontStyles(s, false);
         if (CB.syncTurnStatsFooter) CB.syncTurnStatsFooter(null, s, false);
-        outline.sync(false);
         return;
       }
 
@@ -1171,7 +1168,6 @@
       if (CB.syncTaskbarBadge) {
         CB.syncTaskbarBadge(monStats.unreadCount || 0, Boolean(s.taskbarUnreadBadge));
       }
-      outline.sync(Boolean(s.conversationOutline));
       if (CB.syncTurnStatsFooter) {
         CB.syncTurnStatsFooter(snap, s, Boolean(dom.isCodexComposer && s.turnStatsFooter));
       }
@@ -1357,7 +1353,6 @@
       htmlMo.disconnect();
       effects.dispose();
       popovers.dispose();
-      outline.dispose();
       if (CB.disposeSidebarUi) CB.disposeSidebarUi();
       if (CB.syncTaskbarBadge) CB.syncTaskbarBadge(0, false);
       if (CB.applyFontStyles) CB.applyFontStyles({}, false);
