@@ -6,6 +6,36 @@ A zero-dependency, non-invasive UI enhancement plugin for **OpenAI Codex Desktop
 
 It attaches via local Chrome DevTools Protocol (CDP) and reads local SQLite & JSONL session telemetry in `~/.codex` read-only — without modifying Codex installation files, requiring network access, or installing third-party npm packages (runs natively on Node.js `>= 22.13`).
 
+## Screenshots
+
+These screenshots show Codex Beauty’s [standalone visual preview](#1-standalone-visual-preview-no-codex-restart-needed) with sample sessions and usage data.
+
+### Workspace
+
+The composer beam highlights active generation, and the outer halo tracks the remaining quota. The sidebar groups running and unread chats, and the left navigation rail has a new-chat-window button. The turn outline sits on the right, with the latest turn’s stats just above the composer.
+
+![Codex Beauty workspace with a running composer beam, quota halo, task monitor, new-chat-window button, and turn outline](docs/images/workspace.png)
+
+### Composer telemetry
+
+Hover over or click a status indicator at the bottom right of the composer to open its details.
+
+| Context window | Generation speed | Dual-ring quota |
+| --- | --- | --- |
+| ![Context breakdown and input cache reuse](docs/images/context.png) | ![Session statistics and throughput chart with a hovered request](docs/images/speed.png) | ![Remaining 5-hour and weekly quota and their reset times](docs/images/quota.png) |
+
+### Usage overview
+
+The usage dashboard shows request and token totals, cache hit rate, estimated API cost, a 53-week activity heatmap, and usage by model.
+
+![Light-theme usage overview with summary metrics, a 53-week activity heatmap, and model breakdown](docs/images/usage-overview.png)
+
+### Settings
+
+In the preview, open **Settings → Effects & Sidebar** to change the composer beam’s palette and speed, choose which quota the halo displays, and configure sidebar effects.
+
+![Codex Beauty settings showing composer beam, quota halo, and sidebar controls](docs/images/settings.png)
+
 ## Visual Features
 
 - **WebGL SDF Working Composer Beam**: Smoothly orbits the rounded composer border while Codex is generating and fades out cleanly when idle. Includes 6 palettes (`Gemini`, `Aurora`, `Colorful`, `Neon`, `Accent`, `Quota`) and `0.25x - 2.0x` speed scaling (with automatic SVG dashed fallback when WebGL is unavailable).
