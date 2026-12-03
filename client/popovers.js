@@ -107,7 +107,12 @@
     var el = document.createElementNS('http://www.w3.org/2000/svg', tag);
     if (attrs) {
       for (var k in attrs) {
-        if (attrs[k] != null) el.setAttribute(k, String(attrs[k]));
+        if (attrs[k] != null) {
+          el.setAttribute(k, String(attrs[k]));
+          if ((k === 'stroke' || k === 'fill') && String(attrs[k]).startsWith('var(--cb-')) {
+            el.style.setProperty(k, String(attrs[k]), 'important');
+          }
+        }
       }
     }
     return el;
@@ -124,6 +129,7 @@
         else if (k === 'style' && typeof v === 'object') {
           for (var sk in v) {
             if (sk.startsWith('--')) el.style.setProperty(sk, v[sk]);
+            else if (sk === 'color' && String(v[sk]).startsWith('var(--cb-')) el.style.setProperty(sk, v[sk], 'important');
             else el.style[sk] = v[sk];
           }
         }
