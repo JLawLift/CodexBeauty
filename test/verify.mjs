@@ -1,0 +1,202 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import vm from 'node:vm';
+import { buildClientBundle } from '../lib/bundle.mjs';
+import { buildCleanLaunchEnv, resolveCodexDesktopExe } from '../bin/codex-beauty.mjs';
+import { createCodexDataService, stripExtendedPath } from '../lib/codex-data.mjs';
+import { estimateUsageCostUsd, formatMoney, formatTokens } from '../lib/pricing.mjs';
+import { startPreviewServer } from '../lib/preview-server.mjs';
+import { createSettingsStore } from '../lib/settings.mjs';
+
+const ROOT = process.cwd();
+
+function testSyntaxAndBundle() {
+  const mjsDirs = ['bin', 'lib', 'test'];
+  for (const dir of mjsDirs) {
+    for (const f of readdirSync(join(ROOT, dir))) {
+      if (f.endsWith('.mjs')) {
+        execFileSync(process.execPath, ['--check', join(ROOT, dir, f)], { stdio: 'pipe' });
+      }
+    }
+  }
+  const { code, hash } = buildClientBundle({ initial: { test: true } });
+  assert.ok(hash && hash.length === 12, 'Bundle hash should be 12 chars');
+  // Parse compiled browser IIFE without executing browser DOM calls
+  new vm.Script(code, { filename: 'codex-beauty.bundle.js' });
+  console.log('[PASS] Syntax check & client bundle syntax verified (hash=' + hash + ')');
+}
+
+function testPricingAndAccounting() {
+  // cached_input_tokens=8000 is subset of input_tokens=10000 => fresh=2000, cached=8000, out=1000
+  const cost = estimateUsageCostUsd('gpt-6.2-sol', {
+    input_tokens: 10_000,
+    cached_input_tokens: 8_000,
+    output_tokens: 1_000
+  });
+  const expected = (2000 * 2.5 + 8000 * 0.25 + 1000 * 10) / 1_000_000;
+  assert.ok(Math.abs(cost - expected) < 1e-9, `Expected ${expected}, got ${cost}`);
+  assert.equal(formatTokens(1500, 'intl'), '1.5K');
+  assert.equal(formatTokens(25000, 'zh'), '2.5万');
+  assert.equal(formatMoney(1, 'USD'), '$1.00');
+  assert.equal(stripExtendedPath('\\\\?\\C:\\Users\\test'), 'C:\\Users\\test');
+  console.log('[PASS] Pricing & OpenAI token accounting verified');
+}
+
+function testSettingsPersistence() {
+  const tmp = mkdtempSync(join(tmpdir(), 'cb-settings-'));
+  try {
+    const store = createSettingsStore(tmp);
+    const initial = store.get();
+    assert.equal(initial.enabled, true);
+    assert.equal(initial.language, 'en');
+    assert.equal(initial.numberUnit, 'intl');
+    const updated = store.update({
+      composerWorkingBeamPalette: 'aurora',
+      composerWorkingBeamSpeed: 165,
+      userBubbleTintEnabled: true,
+      userBubbleTintStrength: 40,
+      sidebarMonitorGroup: false,
+      uiFontFamily: '"Inter"; evil{}',
+      uiFontWeight: '500'
+    });
+    assert.equal(updated.composerWorkingBeamPalette, 'aurora');
+    assert.equal(updated.composerWorkingBeamSpeed, 165);
+    assert.equal(updated.sidebarMonitorGroup, false);
+    assert.equal(updated.uiFontFamily, '"Inter" evil');
+    assert.equal(updated.uiFontWeight, '500');
+
+    const store2 = createSettingsStore(tmp);
+    assert.equal(store2.get().composerWorkingBeamPalette, 'aurora');
+    assert.equal(store2.get().userBubbleTintStrength, 40);
+
+    store2.saveCustomCss('.test-cb { color: red; }');
+    assert.equal(store2.loadCustomCss(), '.test-cb { color: red; }');
+
+    const reset = store2.reset();
+    assert.equal(reset.composerWorkingBeamPalette, 'gemini');
+    console.log('[PASS] Settings & custom.css atomic persistence verified');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+function testRealCodexData() {
+  const svc = createCodexDataService();
+  const threads = svc.listThreads();
+  assert.ok(Array.isArray(threads), 'listThreads must return array');
+  assert.ok(threads.length > 0, 'Expected at least 1 local thread in ~/.codex');
+
+  const snap = svc.getThreadSnapshot(threads[0].id);
+  assert.equal(snap.threadId, threads[0].id);
+  assert.ok(Array.isArray(snap.runningThreads), 'runningThreads must be array');
+  assert.ok(Array.isArray(snap.unreadThreads), 'unreadThreads must be array');
+  assert.ok(snap.contextWindow.maxTokens > 0, 'contextWindow.maxTokens must be > 0');
+  assert.ok(Array.isArray(snap.contextWindow.categories) && snap.contextWindow.categories.length >= 1);
+  const catSum = snap.contextWindow.categories.reduce((acc, c) => acc + c.tokens, 0);
+  assert.equal(catSum, snap.contextWindow.maxTokens, 'Context categories (including free) must sum to maxTokens');
+
+  const dash = svc.getDashboardSummary({ force: true });
+  assert.equal(dash.heatmap.length, 371, '53-week heatmap must contain 371 days');
+  assert.ok(dash.totals.sessions > 0, 'Dashboard should count local sessions');
+  console.log(
+    `[PASS] Real ~/.codex parsing verified (threads=${threads.length}, unread=${snap.unreadThreads.length}, latestModel=${snap.shortModel}, ctx=${snap.contextWindow.usedTokens}/${snap.contextWindow.maxTokens}, rate5h=${snap.rateLimits?.primary?.remainingPercent ?? '-'}%)`
+  );
+}
+
+async function testPreviewServerAndCliStatus() {
+  const srv = await startPreviewServer({ port: 0 });
+  try {
+    const htmlRes = await fetch(`${srv.url}/`);
+    assert.equal(htmlRes.status, 200);
+    const html = await htmlRes.text();
+    assert.ok(html.includes('data-composer-body'), 'Preview HTML should include Codex composer marker');
+
+    const jsRes = await fetch(`${srv.url}/codex-beauty.js`);
+    assert.equal(jsRes.status, 200);
+    const js = await jsRes.text();
+    assert.ok(js.includes('__codexBeautyHash'), 'Bundle JS should include guard');
+
+    const initRes = await fetch(`${srv.url}/api/initial`);
+    assert.equal(initRes.status, 200);
+    const initJson = await initRes.json();
+    assert.ok(initJson.settings && initJson.snapshot, 'Initial state API should return settings and snapshot');
+
+    const dashRes = await fetch(`${srv.url}/api/dashboard`);
+    assert.equal(dashRes.status, 200);
+    const dashJson = await dashRes.json();
+    assert.equal(dashJson.dashboard.heatmap.length, 371);
+
+    const statusOut = execFileSync(process.execPath, [join(ROOT, 'bin', 'codex-beauty.mjs'), 'status'], {
+      encoding: 'utf8'
+    });
+    assert.ok(statusOut.includes('Codex Beauty Status'));
+
+    if (process.platform === 'win32') {
+      const resolved = resolveCodexDesktopExe();
+      assert.ok(resolved && resolved.exe, 'Should resolve Codex Desktop executable');
+      assert.equal(resolved.isMsixAlias, true, 'Should prefer MSIX chatgpt-desktop.exe alias over raw WindowsApps exe');
+      assert.ok(resolved.exe.toLowerCase().endsWith('chatgpt-desktop.exe'));
+      const env = buildCleanLaunchEnv({ ELECTRON_RUN_AS_NODE: '1', NODE_OPTIONS: '--inspect', CODEX_CLI_PATH: 'x', PATH: 'y' });
+      assert.equal(env.ELECTRON_RUN_AS_NODE, undefined);
+      assert.equal(env.NODE_OPTIONS, undefined);
+      assert.equal(env.CODEX_CLI_PATH, undefined);
+      assert.equal(env.PATH, 'y');
+    }
+    console.log('[PASS] Preview server endpoints, MSIX alias resolution & CLI status verified');
+  } finally {
+    await srv.close();
+  }
+}
+
+function testGlobalRateLimitFreshness() {
+  const tmp = mkdtempSync(join(tmpdir(), 'cb-codex-'));
+  try {
+    const sessDir = join(tmp, 'sessions');
+    mkdirSync(sessDir, { recursive: true });
+    const oldId = '11111111-1111-4111-8111-111111111111';
+    const newId = '22222222-2222-4222-8222-222222222222';
+    writeFileSync(
+      join(sessDir, `rollout-old-${oldId}.jsonl`),
+      [
+        JSON.stringify({ timestamp: '2026-12-03T05:00:00.000Z', type: 'session_meta', payload: { session_id: oldId } }),
+        JSON.stringify({
+          timestamp: '2026-12-03T05:01:00.000Z',
+          type: 'event_msg',
+          payload: { type: 'token_count', rate_limits: { primary: { used_percent: 10, window_minutes: 300 }, secondary: { used_percent: 5, window_minutes: 10080 } } }
+        })
+      ].join('\n'),
+      'utf8'
+    );
+    writeFileSync(
+      join(sessDir, `rollout-new-${newId}.jsonl`),
+      [
+        JSON.stringify({ timestamp: '2026-12-03T06:00:00.000Z', type: 'session_meta', payload: { session_id: newId } }),
+        JSON.stringify({
+          timestamp: '2026-12-03T06:05:00.000Z',
+          type: 'event_msg',
+          payload: { type: 'token_count', rate_limits: { primary: { used_percent: 65, window_minutes: 300 }, secondary: { used_percent: 28, window_minutes: 10080 } } }
+        })
+      ].join('\n'),
+      'utf8'
+    );
+    const svc = createCodexDataService(tmp);
+    const snap = svc.getThreadSnapshot(oldId);
+    assert.equal(snap.threadId, oldId);
+    assert.equal(snap.rateLimits?.primary?.usedPercent, 65, 'Snapshot on older thread must prefer globally newer rateLimits');
+    assert.equal(snap.rateLimits?.primary?.remainingPercent, 35);
+    console.log('[PASS] Cross-thread global rateLimits freshness verified');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+testSyntaxAndBundle();
+testPricingAndAccounting();
+testSettingsPersistence();
+testGlobalRateLimitFreshness();
+testRealCodexData();
+await testPreviewServerAndCliStatus();
+console.log('ALL CHECKS PASSED');

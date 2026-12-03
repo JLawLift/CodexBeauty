@@ -1,0 +1,20 @@
+{
+  "name": "codex-beauty",
+  "version": "1.0.0",
+  "description": "Non-invasive visual enhancement plugin for OpenAI Codex Desktop inspired by agy-powertools.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "bin": {
+    "codex-beauty": "./bin/codex-beauty.mjs"
+  },
+  "scripts": {
+    "start": "node bin/codex-beauty.mjs daemon",
+    "launch": "node bin/codex-beauty.mjs launch",
+    "preview": "node bin/codex-beauty.mjs preview",
+    "status": "node bin/codex-beauty.mjs status",
+    "test": "node test/verify.mjs"
+  },
+  "license": "MIT"
+}

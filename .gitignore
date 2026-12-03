@@ -1,0 +1,14 @@
+# Local shortcuts and extracted third-party application icons (generated per-machine by scripts/create-shortcut.ps1)
+*.lnk
+assets/*.ico
+
+# JetBrains IDEs
+.idea/
+*.iml
+
+# Node & OS artifacts
+node_modules/
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
