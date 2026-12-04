@@ -211,7 +211,13 @@
         numberUnit: 'intl',
         currency: 'USD',
         showFloatingTrigger: true,
-        multiWindowActions: true
+        multiWindowActions: true,
+        wallpaperEnabled: false,
+        wallpaperPaths: [],
+        wallpaperActivePath: '',
+        wallpaperOpacity: 32,
+        wallpaperBlur: 0,
+        wallpaperFit: 'cover'
       },
       customCss: '',
       snapshot: null,
@@ -256,6 +262,97 @@
     var strip = document.createElement('div');
     strip.className = 'cb-composer-strip';
     strip.setAttribute('data-cb-root', 'strip');
+
+    var wallpaperLayer = document.createElement('div');
+    wallpaperLayer.className = 'cb-wallpaper-layer';
+    wallpaperLayer.setAttribute('data-cb-root', 'wallpaper');
+    var wallpaperImgEl = document.createElement('div');
+    wallpaperImgEl.className = 'cb-wallpaper-img';
+    var wallpaperScrimEl = document.createElement('div');
+    wallpaperScrimEl.className = 'cb-wallpaper-scrim';
+    wallpaperLayer.appendChild(wallpaperImgEl);
+    wallpaperLayer.appendChild(wallpaperScrimEl);
+
+    var wallpaperFullCache = new Map();
+    var wallpaperThumbCache = new Map();
+    var wallpaperInFlight = new Map();
+
+    function loadWallpaperAsset(filePath, thumbnail) {
+      if (disposed || !filePath) return Promise.resolve({ ok: false, path: filePath || '', exists: false });
+      var cache = thumbnail ? wallpaperThumbCache : wallpaperFullCache;
+      if (cache.has(filePath)) return Promise.resolve(cache.get(filePath));
+      var key = (thumbnail ? 'thumb|' : 'full|') + filePath;
+      if (wallpaperInFlight.has(key)) return wallpaperInFlight.get(key);
+      var p = rpc('getWallpaperImage', { path: filePath, thumbnail: Boolean(thumbnail) }, 20000).then(function (res) {
+        wallpaperInFlight.delete(key);
+        if (res && res.ok && res.dataUrl) {
+          cache.set(filePath, res);
+        }
+        return res || { ok: false, path: filePath, exists: false };
+      }).catch(function (err) {
+        wallpaperInFlight.delete(key);
+        return { ok: false, path: filePath, exists: false, error: (err && err.message) || 'error' };
+      });
+      wallpaperInFlight.set(key, p);
+      return p;
+    }
+
+    function clearWallpaperLayer() {
+      var doc = document.documentElement;
+      doc.classList.remove('cb-wallpaper-active');
+      doc.style.removeProperty('--cb-wp-opacity');
+      doc.style.removeProperty('--cb-wp-blur');
+      doc.style.removeProperty('--cb-wp-fit');
+      if (wallpaperLayer.parentElement) wallpaperLayer.parentElement.removeChild(wallpaperLayer);
+    }
+
+    function syncWallpaper() {
+      var doc = document.documentElement;
+      var s = state.settings;
+      var activePath = s.enabled && s.wallpaperEnabled ? (s.wallpaperActivePath || '') : '';
+      var op = Math.max(0.1, Math.min(1, (Number(s.wallpaperOpacity) || 32) / 100));
+      var blur = Math.max(0, Math.min(24, Number(s.wallpaperBlur) || 0));
+      var fit = s.wallpaperFit === 'contain' ? 'contain' : 'cover';
+      doc.style.setProperty('--cb-wp-opacity', String(op));
+      doc.style.setProperty('--cb-wp-blur', blur + 'px');
+      doc.style.setProperty('--cb-wp-fit', fit);
+
+      if (!activePath) {
+        doc.classList.remove('cb-wallpaper-active');
+        if (wallpaperLayer.parentElement) wallpaperLayer.parentElement.removeChild(wallpaperLayer);
+        return;
+      }
+
+      if (document.body) {
+        if (wallpaperLayer.parentElement !== document.body || document.body.firstChild !== wallpaperLayer) {
+          document.body.insertBefore(wallpaperLayer, document.body.firstChild);
+        }
+      }
+
+      var cached = wallpaperFullCache.get(activePath);
+      if (cached && cached.ok && cached.dataUrl) {
+        var nextBg = 'url("' + cached.dataUrl + '")';
+        if (wallpaperImgEl.style.backgroundImage !== nextBg) {
+          wallpaperImgEl.style.backgroundImage = nextBg;
+        }
+        doc.classList.add('cb-wallpaper-active');
+        return;
+      }
+
+      loadWallpaperAsset(activePath, false).then(function (res) {
+        if (disposed) return;
+        if (state.settings.wallpaperActivePath !== activePath || !state.settings.enabled || !state.settings.wallpaperEnabled) {
+          return;
+        }
+        if (res && res.ok && res.dataUrl) {
+          wallpaperImgEl.style.backgroundImage = 'url("' + res.dataUrl + '")';
+          doc.classList.add('cb-wallpaper-active');
+        } else {
+          doc.classList.remove('cb-wallpaper-active');
+          if (wallpaperLayer.parentElement) wallpaperLayer.parentElement.removeChild(wallpaperLayer);
+        }
+      });
+    }
 
     function createRailIconSvg() {
       var ns = 'http://www.w3.org/2000/svg';
@@ -440,6 +537,7 @@
 
       customStyleEl.textContent = enabled && state.settings.customCssEnabled ? (state.customCss || '') : '';
       mountRailButton();
+      syncWallpaper();
     }
 
     function createPersistentTrigger(key, testId, buildContent) {
@@ -1011,7 +1109,109 @@
           if (disposed) return;
           state.sidebarPreview = Boolean(val);
           syncAll();
+        },
+        onPickWallpapers: function () {
+          if (disposed) return Promise.resolve({ canceled: true });
+          if (window.electronBridge && typeof window.electronBridge.getPathForFile === 'function') {
+            return pickWallpapersNative();
+          }
+          return rpc('pickWallpapers', {}, 300000).then(function (r) {
+            if (disposed) return r;
+            if (r && r.settings) {
+              state.settings = r.settings;
+              syncAll();
+            }
+            return r;
+          });
+        },
+        loadWallpaperThumbnail: function (filePath) {
+          return loadWallpaperAsset(filePath, true);
         }
+      });
+    }
+
+    function resolvePickedFilePath(file) {
+      if (!file) return '';
+      if (window.electronBridge && typeof window.electronBridge.getPathForFile === 'function') {
+        try {
+          var p = window.electronBridge.getPathForFile(file);
+          if (typeof p === 'string' && p.trim()) return p.trim();
+        } catch (_err) {
+          // Ignore and check File.path fallback
+        }
+      }
+      if (typeof file.path === 'string' && file.path.trim()) return file.path.trim();
+      return '';
+    }
+
+    function pickWallpapersNative() {
+      return new Promise(function (resolve, reject) {
+        var input = document.createElement('input');
+        input.type = 'file';
+        input.multiple = true;
+        input.accept = 'image/*,.png,.jpg,.jpeg,.webp,.gif,.bmp,.avif,.svg';
+        input.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;';
+        document.body.appendChild(input);
+
+        var settled = false;
+        var focusTimer = null;
+
+        function cleanup() {
+          if (focusTimer) {
+            clearTimeout(focusTimer);
+            focusTimer = null;
+          }
+          input.removeEventListener('change', onChange);
+          input.removeEventListener('cancel', onCancel);
+          window.removeEventListener('focus', onWindowFocus);
+          if (input.parentNode) input.parentNode.removeChild(input);
+        }
+
+        function onChange() {
+          if (settled) return;
+          settled = true;
+          var files = Array.prototype.slice.call(input.files || []);
+          cleanup();
+          if (files.length === 0) {
+            resolve({ canceled: true, added: [], settings: state.settings });
+            return;
+          }
+          var paths = files.map(resolvePickedFilePath).filter(Boolean);
+          if (paths.length === 0) {
+            reject(new Error('Could not resolve local file path from picker'));
+            return;
+          }
+          rpc('addWallpaperPaths', { paths: paths }).then(function (r) {
+            if (!disposed && r && r.settings) {
+              state.settings = r.settings;
+              syncAll();
+            }
+            resolve(r);
+          }).catch(reject);
+        }
+
+        function onCancel() {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve({ canceled: true, added: [], settings: state.settings });
+        }
+
+        function onWindowFocus() {
+          if (settled || focusTimer) return;
+          focusTimer = setTimeout(function () {
+            if (!settled) {
+              settled = true;
+              cleanup();
+              resolve({ canceled: true, added: [], settings: state.settings });
+            }
+          }, 450);
+        }
+
+        input.addEventListener('change', onChange);
+        input.addEventListener('cancel', onCancel);
+        window.addEventListener('focus', onWindowFocus);
+        input.click();
       });
     }
 
@@ -1032,6 +1232,7 @@
         clearFooterHostAttrs(lastFooterHost);
         lastFooterHost = null;
         if (strip.parentElement) strip.parentElement.removeChild(strip);
+        clearWallpaperLayer();
         effects.update({ showBeam: false, showQuotaHalo: false, active: false });
         if (CB.disposeSidebarUi) CB.disposeSidebarUi();
         if (CB.syncTaskbarBadge) CB.syncTaskbarBadge(0, false);
@@ -1360,6 +1561,7 @@
       hideRailTip();
       clearFooterHostAttrs(lastFooterHost);
       lastFooterHost = null;
+      clearWallpaperLayer();
       if (strip.parentElement) strip.parentElement.removeChild(strip);
       if (newWinBtn.parentElement) newWinBtn.parentElement.removeChild(newWinBtn);
       if (railBtn.parentElement) railBtn.parentElement.removeChild(railBtn);

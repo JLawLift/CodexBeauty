@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import vm from 'node:vm';
 import { buildClientBundle } from '../lib/bundle.mjs';
 import { buildCleanLaunchEnv, resolveCodexDesktopExe } from '../bin/codex-beauty.mjs';
 import { createCodexDataService, stripExtendedPath } from '../lib/codex-data.mjs';
+import { createRpcHandler } from '../lib/host.mjs';
 import { estimateUsageCostUsd, formatMoney, formatTokens } from '../lib/pricing.mjs';
 import { startPreviewServer } from '../lib/preview-server.mjs';
-import { createSettingsStore } from '../lib/settings.mjs';
+import { createSettingsStore, DEFAULT_SETTINGS } from '../lib/settings.mjs';
+import { createWallpaperService } from '../lib/wallpaper.mjs';
 
 const ROOT = process.cwd();
 
@@ -53,6 +55,31 @@ function testSettingsPersistence() {
     assert.equal(initial.enabled, true);
     assert.equal(initial.language, 'en');
     assert.equal(initial.numberUnit, 'intl');
+    assert.equal(initial.wallpaperEnabled, false);
+    assert.deepEqual(initial.wallpaperPaths, []);
+    assert.equal(initial.wallpaperActivePath, '');
+    assert.equal(initial.wallpaperOpacity, 32);
+    assert.equal(initial.wallpaperBlur, 0);
+    assert.equal(initial.wallpaperFit, 'cover');
+
+    // Mutating returned array must not affect cached store or DEFAULT_SETTINGS
+    initial.wallpaperPaths.push('C:\\mutated.png');
+    assert.deepEqual(store.get().wallpaperPaths, []);
+    assert.deepEqual(DEFAULT_SETTINGS.wallpaperPaths, []);
+
+    const wpTest = store.update({
+      wallpaperPaths: ['C:\\wall\\a.png', 'C:\\wall\\a.png', 'C:\\wall\\b.jpg'],
+      wallpaperActivePath: 'C:\\wall\\b.jpg',
+      wallpaperEnabled: true,
+      wallpaperOpacity: 50,
+      wallpaperBlur: 4,
+      wallpaperFit: 'contain'
+    });
+    assert.deepEqual(wpTest.wallpaperPaths, ['C:\\wall\\a.png', 'C:\\wall\\b.jpg']);
+    assert.equal(wpTest.wallpaperActivePath, 'C:\\wall\\b.jpg');
+    assert.equal(wpTest.wallpaperEnabled, true);
+    const savedJson = readFileSync(store.settingsPath, 'utf8');
+    assert.ok(!savedJson.includes('data:image'), 'settings.json must store only paths, never base64 image data');
     const updated = store.update({
       composerWorkingBeamPalette: 'aurora',
       composerWorkingBeamSpeed: 165,
@@ -193,9 +220,63 @@ function testGlobalRateLimitFreshness() {
   }
 }
 
+async function testWallpaperServiceAndRpc() {
+  const tmp = mkdtempSync(join(tmpdir(), 'cb-wallpaper-'));
+  try {
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+      'base64'
+    );
+    const wp1 = join(tmp, 'wall-one.png');
+    const wp2 = join(tmp, 'wall-two.png');
+    const missing = join(tmp, 'does-not-exist.png');
+    writeFileSync(wp1, pngBytes);
+    writeFileSync(wp2, pngBytes);
+
+    const store = createSettingsStore(tmp);
+    const wallpaperService = createWallpaperService();
+    const rpc = createRpcHandler({
+      settingsStore: store,
+      dataService: createCodexDataService(tmp),
+      wallpaperService
+    });
+
+    const addRes = await rpc('addWallpaperPaths', { paths: [wp1, missing, wp2] });
+    assert.deepEqual(addRes.added, [wp1, wp2]);
+    assert.equal(addRes.invalid.length, 1);
+    assert.equal(addRes.settings.wallpaperActivePath, wp1);
+    assert.equal(addRes.settings.wallpaperEnabled, true);
+    assert.deepEqual(addRes.settings.wallpaperPaths, [wp1, wp2]);
+
+    const imgRes = await rpc('getWallpaperImage', { path: wp1, thumbnail: true });
+    assert.equal(imgRes.ok, true);
+    assert.ok(imgRes.dataUrl.startsWith('data:image/png;base64,'));
+
+    await assert.rejects(
+      () => rpc('getWallpaperImage', { path: missing }),
+      /not registered/i
+    );
+
+    const switched = await rpc('updateSettings', { patch: { wallpaperActivePath: wp2 } });
+    assert.equal(switched.settings.wallpaperActivePath, wp2);
+    const imgRes2 = await rpc('getWallpaperImage', { path: wp2, thumbnail: false });
+    assert.equal(imgRes2.ok, true);
+
+    rmSync(wp2);
+    const gone = await rpc('getWallpaperImage', { path: wp2, thumbnail: true });
+    assert.equal(gone.ok, false);
+    assert.equal(gone.exists, false);
+
+    console.log('[PASS] Wallpaper service, path-only storage & RPC verified');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 testSyntaxAndBundle();
 testPricingAndAccounting();
 testSettingsPersistence();
+await testWallpaperServiceAndRpc();
 testGlobalRateLimitFreshness();
 testRealCodexData();
 await testPreviewServerAndCliStatus();

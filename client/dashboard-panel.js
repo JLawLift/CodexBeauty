@@ -21,7 +21,10 @@
       cssTimer: 0,
       cssDirty: false,
       beamPreview: Boolean(ctx.getBeamPreview && ctx.getBeamPreview()),
-      sidebarPreview: Boolean(ctx.getSidebarPreview && ctx.getSidebarPreview())
+      sidebarPreview: Boolean(ctx.getSidebarPreview && ctx.getSidebarPreview()),
+      wpPicking: false,
+      wpError: '',
+      wpThumbs: {}
     };
 
     var backdrop = h('div', { className: 'cb-modal-backdrop', 'data-cb-root': 'modal' });
@@ -61,6 +64,30 @@
         render();
       });
       render();
+    }
+
+    function ensureWallpaperThumbs(paths) {
+      if (!ctx.loadWallpaperThumbnail || !Array.isArray(paths)) return;
+      paths.forEach(function (p) {
+        if (!p || state.wpThumbs[p]) return;
+        state.wpThumbs[p] = { loading: true, dataUrl: '', exists: true, error: '' };
+        ctx.loadWallpaperThumbnail(p).then(function (res) {
+          if (!backdrop.isConnected) return;
+          state.wpThumbs[p] = {
+            loading: false,
+            dataUrl: (res && res.dataUrl) || '',
+            exists: Boolean(res && res.ok && res.exists),
+            error: (res && res.error) || ''
+          };
+          render();
+        });
+      });
+    }
+
+    function pathBaseName(p) {
+      if (!p || typeof p !== 'string') return '';
+      var parts = p.split(/[\\/]/);
+      return parts[parts.length - 1] || p;
     }
 
     function mkSwitch(checked, onToggle) {
@@ -398,6 +425,195 @@
           }),
           mkSwitch(s.userBubbleTintEnabled, function (v) { applyPatch({ userBubbleTintEnabled: v }); })
         ])
+      ]));
+
+      // Codex Desktop local wallpaper path manager & card switcher
+      var wpPaths = Array.isArray(s.wallpaperPaths) ? s.wallpaperPaths : [];
+      ensureWallpaperThumbs(wpPaths);
+      var wpActive = s.wallpaperActivePath || '';
+      var wpEnabled = Boolean(s.wallpaperEnabled && wpActive);
+
+      function triggerPickWallpapers() {
+        if (!ctx.onPickWallpapers || state.wpPicking) return;
+        state.wpPicking = true;
+        state.wpError = '';
+        var req = ctx.onPickWallpapers();
+        render();
+        req.then(function (res) {
+          state.wpPicking = false;
+          if (res && res.settings) {
+            state.settings = Object.assign({}, res.settings);
+            ensureWallpaperThumbs(state.settings.wallpaperPaths || []);
+          }
+          if (res && (!res.added || res.added.length === 0) && Array.isArray(res.invalid) && res.invalid.length > 0) {
+            state.wpError = res.invalid[0].error || uiText(lang, '所选文件不支持作为壁纸', 'Selected file is not a supported image');
+          }
+          render();
+        }).catch(function (err) {
+          state.wpPicking = false;
+          state.wpError = (err && err.message) || uiText(lang, '选择文件失败', 'Failed to open file picker');
+          render();
+        });
+      }
+
+      var wpControls = h('div', { className: 'cb-control-group' }, [
+        ctx.onPickWallpapers && h('button', {
+          type: 'button',
+          className: 'cb-btn cb-btn-primary',
+          'data-testid': 'cb-wp-add-btn',
+          disabled: state.wpPicking,
+          onClick: triggerPickWallpapers,
+          text: state.wpPicking ? uiText(lang, '选择中…', 'Picking…') : uiText(lang, '+ 添加壁纸', '+ Add wallpaper')
+        })
+      ]);
+
+      var wpTuningRow = wpPaths.length > 0
+        ? h('div', { className: 'cb-wp-controls' }, [
+            h('div', { className: 'cb-wp-ctrl-item' }, [
+              h('span', { className: 'cb-wp-ctrl-label', text: uiText(lang, '透明度', 'Opacity') }),
+              mkSlider({
+                min: 10,
+                max: 100,
+                step: 2,
+                value: s.wallpaperOpacity != null ? s.wallpaperOpacity : 32,
+                formatValue: function (v) { return v + '%'; },
+                onLive: function (v) {
+                  state.settings.wallpaperOpacity = v;
+                  document.documentElement.style.setProperty('--cb-wp-opacity', String(v / 100));
+                },
+                onCommit: function (v) { applyPatch({ wallpaperOpacity: v }); }
+              })
+            ]),
+            h('div', { className: 'cb-wp-ctrl-item' }, [
+              h('span', { className: 'cb-wp-ctrl-label', text: uiText(lang, '模糊', 'Blur') }),
+              mkSlider({
+                min: 0,
+                max: 24,
+                step: 1,
+                value: s.wallpaperBlur != null ? s.wallpaperBlur : 0,
+                formatValue: function (v) { return v + 'px'; },
+                onLive: function (v) {
+                  state.settings.wallpaperBlur = v;
+                  document.documentElement.style.setProperty('--cb-wp-blur', v + 'px');
+                },
+                onCommit: function (v) { applyPatch({ wallpaperBlur: v }); }
+              })
+            ]),
+            h('select', {
+              className: 'cb-select',
+              onChange: function (e) { applyPatch({ wallpaperFit: e.target.value }); }
+            }, [
+              h('option', { value: 'cover', selected: s.wallpaperFit !== 'contain', text: uiText(lang, '铺满 (Cover)', 'Fit: Cover') }),
+              h('option', { value: 'contain', selected: s.wallpaperFit === 'contain', text: uiText(lang, '适应 (Contain)', 'Fit: Contain') })
+            ])
+          ])
+        : null;
+
+      var wpGrid = null;
+      if (wpPaths.length === 0) {
+        wpGrid = h('button', {
+          type: 'button',
+          className: 'cb-wp-empty',
+          'data-testid': 'cb-wp-empty',
+          onClick: triggerPickWallpapers
+        }, [
+          h('span', { style: { fontWeight: 600, color: 'var(--cb-fg)' }, text: uiText(lang, '尚未添加壁纸', 'No wallpapers added yet') }),
+          h('span', { style: { fontSize: '11.5px', color: 'var(--cb-muted)' }, text: uiText(lang, '点击此处或上方「+ 添加壁纸」可一次选择多张本地图片', 'Click here or "+ Add wallpaper" above to pick one or more local images') })
+        ]);
+      } else {
+        var cards = [
+          h('div', {
+            className: 'cb-wp-item',
+            'data-testid': 'cb-wp-card-none',
+            'data-active': !wpEnabled ? 'true' : 'false',
+            role: 'button',
+            tabIndex: 0,
+            onClick: function () {
+              applyPatch({ wallpaperEnabled: false, wallpaperActivePath: '' });
+            },
+            onKeydown: function (ev) {
+              if (ev.key === 'Enter' || ev.key === ' ') {
+                ev.preventDefault();
+                applyPatch({ wallpaperEnabled: false, wallpaperActivePath: '' });
+              }
+            }
+          }, [
+            h('div', { className: 'cb-wp-thumb cb-wp-none-thumb' }, [
+              h('span', { text: uiText(lang, '无', 'Off') })
+            ]),
+            h('div', { className: 'cb-wp-name', text: uiText(lang, '默认背景', 'Default') })
+          ])
+        ];
+
+        wpPaths.forEach(function (p) {
+          var isAct = wpEnabled && wpActive === p;
+          var th = state.wpThumbs[p];
+          var thumbContent;
+          if (th && th.dataUrl) {
+            thumbContent = h('img', { src: th.dataUrl, alt: pathBaseName(p), className: 'cb-wp-img-el' });
+          } else if (th && !th.loading && !th.exists) {
+            thumbContent = h('span', { className: 'cb-wp-missing', text: uiText(lang, '文件缺失', 'Missing') });
+          } else {
+            thumbContent = h('span', { className: 'cb-wp-loading', text: uiText(lang, '加载中…', 'Loading…') });
+          }
+          cards.push(h('div', {
+            className: 'cb-wp-item',
+            'data-testid': 'cb-wp-card',
+            'data-active': isAct ? 'true' : 'false',
+            title: p,
+            role: 'button',
+            tabIndex: 0,
+            onClick: function () {
+              applyPatch({ wallpaperEnabled: true, wallpaperActivePath: p });
+            },
+            onKeydown: function (ev) {
+              if (ev.key === 'Enter' || ev.key === ' ') {
+                ev.preventDefault();
+                applyPatch({ wallpaperEnabled: true, wallpaperActivePath: p });
+              }
+            }
+          }, [
+            h('div', { className: 'cb-wp-thumb' }, [
+              thumbContent,
+              isAct && h('span', { className: 'cb-wp-active-badge', text: uiText(lang, '当前', 'Active') }),
+              h('button', {
+                type: 'button',
+                className: 'cb-wp-remove',
+                'data-testid': 'cb-wp-remove',
+                title: uiText(lang, '移除路径', 'Remove path'),
+                onClick: function (ev) {
+                  ev.stopPropagation();
+                  var nextPaths = wpPaths.filter(function (x) { return x !== p; });
+                  var patch = { wallpaperPaths: nextPaths };
+                  if (wpActive === p) {
+                    patch.wallpaperActivePath = '';
+                    patch.wallpaperEnabled = false;
+                  } else if (nextPaths.length === 0) {
+                    patch.wallpaperEnabled = false;
+                  }
+                  applyPatch(patch);
+                },
+                text: '×'
+              })
+            ]),
+            h('div', { className: 'cb-wp-name', text: pathBaseName(p) })
+          ]));
+        });
+
+        wpGrid = h('div', { className: 'cb-wp-grid', 'data-testid': 'cb-wp-grid' }, cards);
+      }
+
+      addItem('general', 'wallpaper background image card 壁纸 背景 图片 卡片', h('div', { className: 'cb-card cb-wp-card-section' }, [
+        h('div', { className: 'cb-wp-head' }, [
+          h('div', {}, [
+            h('div', { className: 'cb-setting-title', text: uiText(lang, 'Codex 壁纸', 'Codex Wallpaper') }),
+            h('div', { className: 'cb-setting-desc', text: uiText(lang, '从电脑选择图片，以卡片方式切换多张壁纸', 'Select local images and switch wallpapers with cards') })
+          ]),
+          wpControls
+        ]),
+        state.wpError && h('div', { className: 'cb-wp-error', text: state.wpError }),
+        wpTuningRow,
+        wpGrid
       ]));
 
       // --- 2. Effects & Sidebar ---
@@ -744,6 +960,10 @@
     }
 
     function render() {
+      var prevScrollEl = modal.querySelector('.cb-settings-content');
+      var prevScrollTop = prevScrollEl ? prevScrollEl.scrollTop : 0;
+      var activeEl = document.activeElement;
+      var activeTestId = activeEl && activeEl.getAttribute ? activeEl.getAttribute('data-testid') : '';
       var lang = state.settings.language || 'en';
       modal.innerHTML = '';
       modal.appendChild(h('div', { className: 'cb-modal-header' }, [
@@ -786,6 +1006,20 @@
       if (state.tab === 'overview') renderOverview(body);
       else renderSettings(body);
       modal.appendChild(body);
+      var nextScrollEl = modal.querySelector('.cb-settings-content');
+      if (nextScrollEl && prevScrollTop > 0) {
+        nextScrollEl.scrollTop = prevScrollTop;
+      }
+      if (activeTestId === 'cb-settings-search') {
+        var refocus = modal.querySelector('[data-testid="cb-settings-search"]');
+        if (refocus && typeof refocus.focus === 'function') {
+          try {
+            refocus.focus();
+            var len = refocus.value ? refocus.value.length : 0;
+            if (typeof refocus.setSelectionRange === 'function') refocus.setSelectionRange(len, len);
+          } catch {}
+        }
+      }
     }
 
     render();
