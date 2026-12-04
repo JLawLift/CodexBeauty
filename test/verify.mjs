@@ -8,7 +8,7 @@ import { buildClientBundle } from '../lib/bundle.mjs';
 import { buildCleanLaunchEnv, resolveCodexDesktopExe } from '../bin/codex-beauty.mjs';
 import { createCodexDataService, stripExtendedPath } from '../lib/codex-data.mjs';
 import { createRpcHandler } from '../lib/host.mjs';
-import { estimateUsageCostUsd, formatMoney, formatTokens } from '../lib/pricing.mjs';
+import { estimateCacheSavingsUsd, estimateUsageCostUsd, formatMoney, formatTokens } from '../lib/pricing.mjs';
 import { startPreviewServer } from '../lib/preview-server.mjs';
 import { createSettingsStore, DEFAULT_SETTINGS } from '../lib/settings.mjs';
 import { createWallpaperService } from '../lib/wallpaper.mjs';
@@ -40,6 +40,9 @@ function testPricingAndAccounting() {
   });
   const expected = (2000 * 2.5 + 8000 * 0.25 + 1000 * 10) / 1_000_000;
   assert.ok(Math.abs(cost - expected) < 1e-9, `Expected ${expected}, got ${cost}`);
+  const saved = estimateCacheSavingsUsd('gpt-6.2-sol', { input_tokens: 10_000, cached_input_tokens: 8_000 });
+  const expectedSaved = (8000 * (2.5 - 0.25)) / 1_000_000;
+  assert.ok(Math.abs(saved - expectedSaved) < 1e-9, `Expected savings ${expectedSaved}, got ${saved}`);
   assert.equal(formatTokens(1500, 'intl'), '1.5K');
   assert.equal(formatTokens(25000, 'zh'), '2.5万');
   assert.equal(formatMoney(1, 'USD'), '$1.00');
@@ -61,6 +64,8 @@ function testSettingsPersistence() {
     assert.equal(initial.wallpaperOpacity, 32);
     assert.equal(initial.wallpaperBlur, 0);
     assert.equal(initial.wallpaperFit, 'cover');
+    assert.equal(initial.themePreset, 'default');
+    assert.equal(initial.sidebarKeepReadInMonitor, false);
 
     // Mutating returned array must not affect cached store or DEFAULT_SETTINGS
     initial.wallpaperPaths.push('C:\\mutated.png');
@@ -86,18 +91,28 @@ function testSettingsPersistence() {
       userBubbleTintEnabled: true,
       userBubbleTintStrength: 40,
       sidebarMonitorGroup: false,
+      sidebarKeepReadInMonitor: true,
+      themePreset: 'pixel-mascots',
       uiFontFamily: '"Inter"; evil{}',
       uiFontWeight: '500'
     });
     assert.equal(updated.composerWorkingBeamPalette, 'aurora');
     assert.equal(updated.composerWorkingBeamSpeed, 165);
     assert.equal(updated.sidebarMonitorGroup, false);
+    assert.equal(updated.sidebarKeepReadInMonitor, true);
+    assert.equal(updated.themePreset, 'pixel-mascots');
     assert.equal(updated.uiFontFamily, '"Inter" evil');
     assert.equal(updated.uiFontWeight, '500');
+
+    assert.equal(store.update({ themePreset: 'morandi' }).themePreset, 'morandi');
+    assert.equal(store.update({ themePreset: 'invalid-preset' }).themePreset, 'default');
+    store.update({ themePreset: 'warm-paper' });
 
     const store2 = createSettingsStore(tmp);
     assert.equal(store2.get().composerWorkingBeamPalette, 'aurora');
     assert.equal(store2.get().userBubbleTintStrength, 40);
+    assert.equal(store2.get().themePreset, 'warm-paper');
+    assert.equal(store2.get().sidebarKeepReadInMonitor, true);
 
     store2.saveCustomCss('.test-cb { color: red; }');
     assert.equal(store2.loadCustomCss(), '.test-cb { color: red; }');
@@ -128,6 +143,16 @@ function testRealCodexData() {
   const dash = svc.getDashboardSummary({ force: true });
   assert.equal(dash.heatmap.length, 371, '53-week heatmap must contain 371 days');
   assert.ok(dash.totals.sessions > 0, 'Dashboard should count local sessions');
+  assert.equal(typeof dash.totals.cacheSavedUsd, 'number');
+  if (dash.models.length > 0) {
+    const m0 = dash.models[0];
+    assert.equal(typeof m0.inputTokens, 'number');
+    assert.equal(typeof m0.cachedInputTokens, 'number');
+    assert.equal(typeof m0.outputTokens, 'number');
+    assert.equal(typeof m0.thinkingTokens, 'number');
+    assert.equal(typeof m0.costSharePercent, 'number');
+    assert.equal(typeof m0.cacheSavedUsd, 'number');
+  }
   console.log(
     `[PASS] Real ~/.codex parsing verified (threads=${threads.length}, unread=${snap.unreadThreads.length}, latestModel=${snap.shortModel}, ctx=${snap.contextWindow.usedTokens}/${snap.contextWindow.maxTokens}, rate5h=${snap.rateLimits?.primary?.remainingPercent ?? '-'}%)`
   );

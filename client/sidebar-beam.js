@@ -7,6 +7,57 @@
   };
 
   var READ_STORE_KEY = 'cb_read_watermarks_v1';
+  var READ_MONITOR_KEY = 'cb_read_monitor_v1';
+
+  function loadRetainedRead() {
+    try {
+      var raw = localStorage.getItem(READ_MONITOR_KEY);
+      var parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter(function (x) { return x && x.id; }).slice(0, 20) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function saveRetainedRead(list) {
+    try {
+      var safe = Array.isArray(list) ? list.filter(function (x) { return x && x.id; }).slice(0, 20) : [];
+      localStorage.setItem(READ_MONITOR_KEY, JSON.stringify(safe));
+    } catch {}
+  }
+
+  function retainReadItems(items) {
+    if (!Array.isArray(items) || items.length === 0) return;
+    var existing = loadRetainedRead();
+    var seen = new Set();
+    var next = [];
+    items.forEach(function (it) {
+      if (!it || !it.id || seen.has(it.id)) return;
+      seen.add(it.id);
+      next.push({
+        id: it.id,
+        rawTid: it.rawTid || '',
+        title: it.title || it.id,
+        shortModel: it.shortModel || '',
+        updatedAtMs: it.updatedAtMs || Date.now()
+      });
+    });
+    existing.forEach(function (it) {
+      if (!it || !it.id || seen.has(it.id)) return;
+      seen.add(it.id);
+      next.push(it);
+    });
+    saveRetainedRead(next.slice(0, 20));
+  }
+
+  function removeRetainedRead(threadId) {
+    if (!threadId) return;
+    saveRetainedRead(loadRetainedRead().filter(function (x) { return x.id !== threadId; }));
+  }
+
+  function clearRetainedRead() {
+    saveRetainedRead([]);
+  }
 
   function loadReadWatermarks() {
     try {
@@ -123,6 +174,12 @@
     if (m) return m[1];
     var m2 = raw.match(/\/(?:thread|c)\/([a-zA-Z0-9_-]{6,})/);
     return m2 ? m2[1] : '';
+  }
+
+  function normalizeThreadId(threadId) {
+    var value = String(threadId || '');
+    var match = value.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+    return match ? match[1].toLowerCase() : value.replace(/^[^:]+:/, '');
   }
 
   function findSidebarRows() {
@@ -359,10 +416,23 @@
     var currentTid = (opts && opts.currentThreadId) || '';
 
     var wmMap = loadReadWatermarks();
-    var running = Array.isArray(opts && opts.runningThreads) ? opts.runningThreads.slice() : [];
+    var running = [];
     var runningById = new Map();
-    for (var ri = 0; ri < running.length; ri++) {
-      if (running[ri] && running[ri].id) runningById.set(running[ri].id, running[ri]);
+    var rawRunning = Array.isArray(opts && opts.runningThreads) ? opts.runningThreads : [];
+    for (var ri = 0; ri < rawRunning.length; ri++) {
+      var rawItem = rawRunning[ri];
+      var runningKey = rawItem && normalizeThreadId(rawItem.id);
+      if (!runningKey) continue;
+      var existingRunning = runningById.get(runningKey);
+      if (existingRunning) {
+        existingRunning.awaitingApproval = Boolean(existingRunning.awaitingApproval || rawItem.awaitingApproval);
+        existingRunning.rawTid = existingRunning.rawTid || rawItem.rawTid;
+        existingRunning.title = existingRunning.title || rawItem.title;
+        existingRunning.shortModel = existingRunning.shortModel || rawItem.shortModel;
+        continue;
+      }
+      runningById.set(runningKey, rawItem);
+      running.push(rawItem);
     }
     var domRows = findSidebarRows();
     for (var dr = 0; dr < domRows.length; dr++) {
@@ -370,8 +440,9 @@
       if (!detectRowDomRunning(rel)) continue;
       var dtid = extractThreadId(rel);
       var drawTid = rel.getAttribute('data-app-action-sidebar-thread-id') || '';
-      if (dtid && runningById.has(dtid)) {
-        runningById.get(dtid).rawTid = drawTid;
+      var runningKey = normalizeThreadId(dtid || drawTid);
+      if (runningKey && runningById.has(runningKey)) {
+        runningById.get(runningKey).rawTid = drawTid;
         continue;
       }
       var item = {
@@ -382,17 +453,19 @@
         awaitingApproval: false
       };
       if (item.id) {
-        runningById.set(item.id, item);
+        runningById.set(normalizeThreadId(item.id), item);
         running.push(item);
       }
     }
 
+    var keepRead = Boolean(opts && opts.keepReadInMonitor);
     var rawUnread = Array.isArray(opts && opts.unreadThreads) ? opts.unreadThreads : [];
     var unread = showUnread
       ? rawUnread.filter(function (u) {
           return u && u.id && u.id !== currentTid && !runningById.has(u.id) && !isThreadDismissed(u.id, u.watermark, wmMap);
         })
       : [];
+    var unreadIdSet = new Set(unread.map(function (u) { return u.id; }));
 
     if (preview && running.length === 0) {
       running.push({
@@ -404,8 +477,20 @@
       });
     }
 
+    var retained = [];
+    if (keepRead) {
+      var rawRetained = loadRetainedRead();
+      var cleanedRetained = rawRetained.filter(function (r) {
+        return r && r.id && !runningById.has(r.id) && !unreadIdSet.has(r.id);
+      });
+      if (cleanedRetained.length !== rawRetained.length) {
+        saveRetainedRead(cleanedRetained);
+      }
+      retained = cleanedRetained.slice(0, 20);
+    }
+
     var existing = document.querySelector('[data-cb-root="sidebar-monitor"]');
-    if (!enabled || (running.length === 0 && unread.length === 0)) {
+    if (!enabled || (running.length === 0 && unread.length === 0 && retained.length === 0)) {
       if (existing && existing.parentElement) existing.parentElement.removeChild(existing);
       lastMonitorSig = '';
       return { runningCount: running.length, unreadCount: unread.length };
@@ -439,8 +524,10 @@
       opts && opts.speed,
       opts && opts.beamEnabled,
       multiWindow,
+      keepRead,
       running.map(function (r) { return r.id + ':' + (r.awaitingApproval ? 1 : 0) + ':' + (r.title || ''); }),
-      unread.map(function (u) { return u.id + ':' + u.watermark; })
+      unread.map(function (u) { return u.id + ':' + u.watermark; }),
+      retained.map(function (r) { return r.id + ':' + (r.title || ''); })
     ]);
 
     if (sig === lastMonitorSig) {
@@ -513,6 +600,7 @@
               var map = loadReadWatermarks();
               unread.forEach(function (u) { map[u.id] = String(u.watermark || '*'); });
               saveReadWatermarks(map);
+              if (keepRead) retainReadItems(unread);
               lastMonitorSig = '';
               if (opts && typeof opts.onReadChanged === 'function') opts.onReadChanged();
             },
@@ -532,6 +620,7 @@
           className: 'cb-run-item',
           onClick: function () {
             markThreadRead(item.id, item.watermark || '*');
+            if (keepRead) retainReadItems([item]);
             navigateToThread(item.id);
             lastMonitorSig = '';
             if (opts && typeof opts.onReadChanged === 'function') opts.onReadChanged();
@@ -540,6 +629,60 @@
         unSec.appendChild(btn);
       });
       existing.appendChild(unSec);
+    }
+
+    if (keepRead && retained.length > 0) {
+      var retSec = h('div', { className: 'cb-run-sec', 'data-testid': 'cb-retained-read-sec' }, [
+        h('div', { className: 'cb-run-head' }, [
+          h('span', { className: 'cb-run-head-left' }, [
+            h('span', { text: uiText(lang, '已读保留', 'Recently read') }),
+            h('span', { className: 'cb-run-count', text: String(retained.length) })
+          ]),
+          h('button', {
+            type: 'button',
+            className: 'cb-run-clear-btn',
+            'data-testid': 'cb-clear-retained-btn',
+            onClick: function () {
+              clearRetainedRead();
+              lastMonitorSig = '';
+              if (opts && typeof opts.onReadChanged === 'function') opts.onReadChanged();
+            },
+            text: uiText(lang, '清空已读', 'Clear read')
+          })
+        ])
+      ]);
+      retained.forEach(function (item) {
+        var rowChildren = [
+          h('span', { className: 'cb-run-dot', 'data-state': 'read' }),
+          h('span', { className: 'cb-run-title', text: item.title || item.id }),
+          item.updatedAtMs && h('span', { className: 'cb-run-meta', text: fmtRelTime(item.updatedAtMs, lang) })
+        ];
+        appendPopoutAction(rowChildren, item);
+        rowChildren.push(h('span', {
+          role: 'button',
+          tabIndex: 0,
+          className: 'cb-run-dismiss-btn',
+          'data-testid': 'cb-run-dismiss-btn',
+          title: uiText(lang, '从监控组移除', 'Remove from monitor'),
+          text: '×',
+          onClick: function (ev) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            removeRetainedRead(item.id);
+            lastMonitorSig = '';
+            if (opts && typeof opts.onReadChanged === 'function') opts.onReadChanged();
+          }
+        }));
+        var btn = h('button', {
+          type: 'button',
+          className: 'cb-run-item cb-run-item-read',
+          onClick: function () {
+            navigateToThread(item.id);
+          }
+        }, rowChildren);
+        retSec.appendChild(btn);
+      });
+      existing.appendChild(retSec);
     }
 
     return { runningCount: running.length, unreadCount: unread.length };

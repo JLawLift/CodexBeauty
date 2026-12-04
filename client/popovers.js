@@ -371,6 +371,24 @@
       }
     });
 
+    var savedHint = tel.cacheSavedUsd > 0
+      ? uiText(lang, '缓存预估节省 ' + fmtMoney(tel.cacheSavedUsd, currency), 'Est. cache saved ' + fmtMoney(tel.cacheSavedUsd, currency))
+      : '';
+
+    var costRow = tel.costUsd != null
+      ? h('div', { className: 'cb-stat-row', title: savedHint || null }, [
+          h('span', { className: 'cb-stat-k', text: uiText(lang, 'API 参考费用', 'Est. API cost') }),
+          h('span', { className: 'cb-stat-v', style: { display: 'inline-flex', alignItems: 'center', gap: '5px' } }, [
+            h('span', { text: fmtMoney(tel.costUsd, currency) }),
+            tel.cacheSavedUsd > 0 && h('span', {
+              className: 'cb-saved-pill',
+              title: savedHint,
+              text: uiText(lang, '省 ' + fmtMoney(tel.cacheSavedUsd, currency), 'Saved ' + fmtMoney(tel.cacheSavedUsd, currency))
+            })
+          ])
+        ])
+      : null;
+
     var root = h('div', {}, [
       h('div', { className: 'cb-pop-head' }, [
         h('span', { className: 'cb-pop-title', text: uiText(lang, '会话统计', 'Session telemetry') }),
@@ -381,7 +399,7 @@
       ]),
       row(uiText(lang, '轮次 / 请求', 'Turns / requests'), (tel.turnCount || 0) + ' / ' + (tel.requestCount || 0)),
       row(uiText(lang, '累计 Token', 'Total tokens'), fmtTokens(tel.totalTokens, unit)),
-      tel.costUsd != null && row(uiText(lang, 'API 参考费用', 'Est. API cost'), fmtMoney(tel.costUsd, currency)),
+      costRow,
       row(uiText(lang, '平均速度', 'Avg speed'), tel.tps != null ? tel.tps + ' tok/s' : '-'),
       row(uiText(lang, '峰值速度', 'Peak speed'), tel.peakTps != null ? tel.peakTps + ' tok/s' : '-'),
       row(uiText(lang, '最近速度', 'Latest speed'), tel.latestTps != null ? tel.latestTps + ' tok/s' : '-')
@@ -436,6 +454,29 @@
       sparkSvg.appendChild(cross);
       sparkSvg.appendChild(hoverDot);
 
+      var detailLeft = h('span', { className: 'cb-spark-detail-left' });
+      var detailRight = h('span', { className: 'cb-spark-detail-right' });
+      var lastPt = series[series.length - 1];
+
+      function setSparkDetail(pt) {
+        if (!pt) {
+          detailLeft.textContent = '';
+          detailRight.textContent = '';
+          return;
+        }
+        var outStr = uiText(lang, '输出 ', 'Out ') + fmtTokens(pt.outputTokens || 0, unit);
+        var durStr = pt.durationMs ? ' · ' + fmtDuration(pt.durationMs) : '';
+        detailLeft.textContent = outStr + durStr;
+        var rawIn = Number(pt.rawInputTokens) || 0;
+        var cIn = Number(pt.cachedInputTokens) || 0;
+        if (rawIn > 0) {
+          detailRight.textContent = uiText(lang, '缓存 ', 'Cache ') + Math.round((cIn / rawIn) * 100) + '%';
+        } else {
+          detailRight.textContent = pt.model || '';
+        }
+      }
+      setSparkDetail(lastPt);
+
       sparkSvg.addEventListener('mousemove', function (ev) {
         var rect = sparkSvg.getBoundingClientRect();
         var relX = rect.width > 0 ? ((ev.clientX - rect.left) / rect.width) * cwW : 0;
@@ -456,6 +497,7 @@
         headLeft.textContent = '#' + best.pt.idx + ' ' + best.pt.tps + ' tok/s';
         var tStr = best.pt.timestampMs ? new Date(best.pt.timestampMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }) : '';
         headRight.textContent = [best.pt.model, tStr].filter(Boolean).join(' · ') || uiText(lang, '单次请求', 'Request');
+        setSparkDetail(best.pt);
       });
 
       sparkSvg.addEventListener('mouseleave', function () {
@@ -466,15 +508,45 @@
         headLeft.className = 'cb-stat-k';
         headLeft.textContent = uiText(lang, '近期吞吐趋势', 'Recent throughput');
         headRight.textContent = uiText(lang, '近 ' + series.length + ' 次 均值 ' + Number(avgVal).toFixed(1) + ' tok/s', 'Last ' + series.length + ' avg ' + Number(avgVal).toFixed(1) + ' tok/s');
+        setSparkDetail(lastPt);
       });
 
       root.appendChild(h('div', { className: 'cb-spark-card' }, [
         h('div', { className: 'cb-spark-head' }, [headLeft, headRight]),
-        sparkSvg
+        sparkSvg,
+        h('div', { className: 'cb-spark-detail' }, [detailLeft, detailRight])
       ]));
     }
 
-    root.appendChild(row(uiText(lang, '缓存命中率', 'Cache hit'), tel.cacheHitPercent != null ? tel.cacheHitPercent + '%' : '-'));
+    root.appendChild(h('div', { className: 'cb-stat-row', title: savedHint || null }, [
+      h('span', { className: 'cb-stat-k', text: uiText(lang, '缓存命中率', 'Cache hit') }),
+      h('span', { className: 'cb-stat-v', text: tel.cacheHitPercent != null ? tel.cacheHitPercent + '%' : '-' })
+    ]));
+
+    var durTip = '';
+    if (tel.durationStats) {
+      var ds = tel.durationStats;
+      durTip = uiText(
+        lang,
+        '最近 ' + fmtDuration(ds.latest) + ' | P50 ' + fmtDuration(ds.p50) + ' | P90 ' + fmtDuration(ds.p90) + ' | 均值 ' + fmtDuration(ds.avg),
+        'Latest ' + fmtDuration(ds.latest) + ' | P50 ' + fmtDuration(ds.p50) + ' | P90 ' + fmtDuration(ds.p90) + ' | Avg ' + fmtDuration(ds.avg)
+      );
+    }
+    var durRow = h('div', { className: 'cb-stat-row cb-stat-row-indent', title: durTip || null }, [
+      h('span', { className: 'cb-stat-k', text: uiText(lang, '估算模型耗时', 'Model duration') }),
+      h('span', { className: 'cb-stat-v', text: fmtDuration(tel.modelTimeMs) })
+    ]);
+
+    var modelMini = null;
+    if (Array.isArray(tel.models) && tel.models.length > 1) {
+      modelMini = h('div', { className: 'cb-model-mini-list' }, tel.models.slice(0, 4).map(function (m) {
+        var share = tel.totalTokens > 0 ? Math.round((m.totalTokens / tel.totalTokens) * 100) : 0;
+        return h('span', {
+          className: 'cb-model-mini-chip',
+          text: (m.shortModel || m.model) + ' · ' + share + '% · ' + fmtMoney(m.costUsd || 0, currency)
+        });
+      }));
+    }
 
     var moreWrap = h('div', { style: { display: 'none' } }, [
       row(uiText(lang, '新增输入', 'Fresh input'), fmtTokens(tel.inputTokens, unit), true),
@@ -484,7 +556,8 @@
         ? fmtTokens(tel.thinkingTokens, unit) + ' (' + Math.min(100, Math.round((tel.thinkingTokens / tel.outputTokens) * 100)) + '%)'
         : fmtTokens(tel.thinkingTokens, unit), true),
       row(uiText(lang, '工具调用', 'Tool calls'), String(tel.toolCount || 0), true),
-      row(uiText(lang, '估算模型耗时', 'Model duration'), fmtDuration(tel.modelTimeMs), true)
+      durRow,
+      modelMini
     ]);
 
     var arrow = h('span', { text: '▸' });
@@ -678,6 +751,83 @@
     return backdrop;
   }
 
+  function computeWeeklyPace(bucket, nowMs) {
+    var now = Number.isFinite(nowMs) ? nowMs : Date.now();
+    if (!bucket || !Number.isFinite(bucket.resetsAtMs) || bucket.resetsAtMs <= now || !Number.isFinite(bucket.remainingPercent)) {
+      return null;
+    }
+    var windowMs = Number(bucket.windowMinutes) >= 1440 ? Number(bucket.windowMinutes) * 60000 : 7 * 86400000;
+    var totalDays = Math.max(1, Math.round(windowMs / 86400000));
+    var remainingMs = Math.max(0, bucket.resetsAtMs - now);
+    var elapsedMs = Math.max(0, windowMs - remainingMs);
+    var remainingPct = Math.max(0, Math.min(100, Number(bucket.remainingPercent)));
+    var expectedRemainingPct = Math.max(0, Math.min(100, (remainingMs / windowMs) * 100));
+    var deltaPct = remainingPct - expectedRemainingPct;
+    var status = deltaPct >= 3 ? 'surplus' : deltaPct <= -3 ? 'fast' : 'steady';
+    var dayIndex = Math.min(totalDays, Math.max(1, Math.floor(elapsedMs / 86400000) + 1));
+    var remainingDays = remainingMs / 86400000;
+    var dailyBudgetPct = remainingDays > 0.05 ? remainingPct / remainingDays : remainingPct;
+    var usedPct = Math.max(0, 100 - remainingPct);
+    var estDaysLeft = null;
+    if (remainingPct <= 0.05) {
+      estDaysLeft = 0;
+    } else if (elapsedMs >= 6 * 3600000 && usedPct >= 0.5) {
+      estDaysLeft = remainingPct / (usedPct / (elapsedMs / 86400000));
+    }
+    return {
+      totalDays: totalDays,
+      dayIndex: dayIndex,
+      remainingPct: remainingPct,
+      expectedRemainingPct: expectedRemainingPct,
+      deltaPct: deltaPct,
+      status: status,
+      dailyBudgetPct: dailyBudgetPct,
+      estDaysLeft: estDaysLeft
+    };
+  }
+
+  function buildQuotaBarWithPace(b, lang, isWeekly) {
+    var rem = b.remainingPercent;
+    var color = quotaSemanticColor(rem, false);
+    var pace = isWeekly ? computeWeeklyPace(b, Date.now()) : null;
+    var fill = h('div', { className: 'cb-quota-bar-fill', style: { width: rem + '%', background: color } });
+    var trackChildren = [rem > 0 ? fill : null];
+    if (pace) {
+      var refTip = uiText(
+        lang,
+        '7 天匀速参考剩余: ' + Math.round(pace.expectedRemainingPct) + '%',
+        'Even 7d reference remaining: ' + Math.round(pace.expectedRemainingPct) + '%'
+      );
+      trackChildren.push(h('div', {
+        className: 'cb-pace-marker',
+        style: { left: Math.max(2, Math.min(98, pace.expectedRemainingPct)).toFixed(1) + '%' },
+        title: refTip
+      }));
+    }
+    var track = h('div', { className: 'cb-quota-bar-track' }, trackChildren);
+    var paceStrip = null;
+    if (pace) {
+      var absDelta = Math.round(Math.abs(pace.deltaPct));
+      var statusLabel = pace.status === 'surplus'
+        ? uiText(lang, '结余 +' + absDelta + '%', 'Surplus +' + absDelta + '%')
+        : pace.status === 'fast'
+          ? uiText(lang, '超前 -' + absDelta + '%', 'Fast -' + absDelta + '%')
+          : uiText(lang, '节奏平稳', 'On pace');
+      var parts = [
+        uiText(lang, '第 ' + pace.dayIndex + '/' + pace.totalDays + ' 天', 'Day ' + pace.dayIndex + '/' + pace.totalDays),
+        uiText(lang, '日均可用 ' + pace.dailyBudgetPct.toFixed(1) + '%', pace.dailyBudgetPct.toFixed(1) + '%/day')
+      ];
+      if (pace.estDaysLeft != null) {
+        parts.push(uiText(lang, '预计可撑 ' + pace.estDaysLeft.toFixed(1) + ' 天', '~' + pace.estDaysLeft.toFixed(1) + 'd runway'));
+      }
+      paceStrip = h('div', { className: 'cb-pace-strip' }, [
+        h('span', { className: 'cb-pace-pill', 'data-status': pace.status, text: statusLabel }),
+        h('span', { className: 'cb-pace-meta', text: parts.join(' · ') })
+      ]);
+    }
+    return { track: track, paceStrip: paceStrip };
+  }
+
   function renderQuotaPopover(rateLimits, settings, onOpenDashboard, resetOpts) {
     var lang = settings.language || 'en';
     var rl = rateLimits || {};
@@ -689,26 +839,25 @@
       ])
     ]);
 
-    function addBucket(label, b) {
+    function addBucket(label, b, isWeekly) {
       if (!b) return;
       var rem = b.remainingPercent;
-      var color = quotaSemanticColor(rem, false);
       var resetText = fmtResetCountdown(b.resetsAtMs, lang);
-      var fill = h('div', { className: 'cb-quota-bar-fill', style: { width: rem + '%', background: color } });
-      var track = h('div', { className: 'cb-quota-bar-track' }, [rem > 0 ? fill : null]);
+      var built = buildQuotaBarWithPace(b, lang, isWeekly);
       root.appendChild(h('div', { className: 'cb-quota-group' }, [
         h('div', { className: 'cb-stat-row', style: { padding: '0' } }, [
           h('span', { className: 'cb-stat-k', text: label }),
           h('span', { className: 'cb-stat-v', text: uiText(lang, '剩余 ' + Math.round(rem) + '%', Math.round(rem) + '% left') })
         ]),
-        track,
+        built.track,
+        built.paceStrip,
         resetText && h('div', { style: { fontSize: '11px', color: 'var(--cb-muted)', textAlign: 'right' }, text: uiText(lang, resetText + '重置', 'Resets in ' + resetText) })
       ]));
     }
 
     if (rl.primary || rl.secondary) {
-      addBucket(uiText(lang, '5 小时限额 · 外环', '5-hour limit · outer ring'), rl.primary);
-      addBucket(uiText(lang, '每周限额 · 内环', 'Weekly limit · inner ring'), rl.secondary);
+      addBucket(uiText(lang, '5 小时限额 · 外环', '5-hour limit · outer ring'), rl.primary, false);
+      addBucket(uiText(lang, '每周限额 · 内环', 'Weekly limit · inner ring'), rl.secondary, true);
     } else {
       root.appendChild(h('div', { style: { padding: '10px 6px', color: 'var(--cb-muted)' }, text: uiText(lang, '当前会话暂无额度采样，发送一次消息后自动采集。', 'No rate-limit sample yet in recent sessions.') }));
     }
@@ -1020,6 +1169,8 @@
   CB.createDualQuotaRingSvg = createDualQuotaRingSvg;
   CB.renderContextPopover = renderContextPopover;
   CB.renderSpeedStatsPopover = renderSpeedStatsPopover;
+  CB.computeWeeklyPace = computeWeeklyPace;
+  CB.buildQuotaBarWithPace = buildQuotaBarWithPace;
   CB.renderQuotaPopover = renderQuotaPopover;
   CB.openResetConfirmModal = openResetConfirmModal;
   CB.createPopoverManager = createPopoverManager;

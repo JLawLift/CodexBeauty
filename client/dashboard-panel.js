@@ -5,8 +5,13 @@
     var fmtTokens = CB.fmtTokens;
     var fmtMoney = CB.fmtMoney;
 
-    var existing = document.querySelector('[data-cb-root="modal"]');
-    if (existing) existing.parentElement.removeChild(existing);
+    var existingModal = document.querySelector('[data-cb-root="modal"]');
+    if (existingModal && existingModal.parentElement) existingModal.parentElement.removeChild(existingModal);
+    var existingPage = document.querySelector('[data-cb-root="page"]');
+    if (existingPage) {
+      if (typeof existingPage.__cbCleanup === 'function') existingPage.__cbCleanup();
+      else if (existingPage.parentElement) existingPage.parentElement.removeChild(existingPage);
+    }
 
     var state = {
       tab: ctx.initialTab || 'overview',
@@ -22,14 +27,62 @@
       cssDirty: false,
       beamPreview: Boolean(ctx.getBeamPreview && ctx.getBeamPreview()),
       sidebarPreview: Boolean(ctx.getSidebarPreview && ctx.getSidebarPreview()),
+      selectedModel: '',
       wpPicking: false,
       wpError: '',
       wpThumbs: {}
     };
 
-    var backdrop = h('div', { className: 'cb-modal-backdrop', 'data-cb-root': 'modal' });
-    var modal = h('div', { className: 'cb-modal' });
-    backdrop.appendChild(modal);
+    var closed = false;
+    var lastRenderedTab = state.tab;
+    var ro = null;
+    var page = h('div', { className: 'cb-page', 'data-cb-root': 'page', 'data-testid': 'cb-page' });
+
+    function findMainSurfaceTarget() {
+      var sels = [
+        '[data-app-shell-surface-backing="true"]',
+        'main[data-app-shell-main-surface]',
+        'main.pv-main'
+      ];
+      for (var i = 0; i < sels.length; i++) {
+        var list = document.querySelectorAll(sels[i]);
+        for (var j = 0; j < list.length; j++) {
+          var el = list[j];
+          var r = el.getBoundingClientRect();
+          if (r.width > 120 && r.height > 120) return el;
+        }
+      }
+      return null;
+    }
+
+    function syncPageBounds() {
+      if (closed) return;
+      var target = findMainSurfaceTarget();
+      var left = 0;
+      var top = 0;
+      var width = window.innerWidth;
+      var height = window.innerHeight;
+      if (target) {
+        var tr = target.getBoundingClientRect();
+        left = Math.max(0, Math.round(tr.left));
+        top = Math.max(0, Math.round(tr.top));
+        width = Math.max(320, Math.round(tr.width));
+        height = Math.max(240, Math.round(tr.height));
+      } else {
+        var sb = document.querySelector('[data-sidebar-navigation-root]');
+        var rail = document.querySelector('[data-app-navigation-rail="true"]');
+        var sbR = sb ? sb.getBoundingClientRect() : null;
+        var railR = rail ? rail.getBoundingClientRect() : null;
+        left = Math.max(sbR ? Math.round(sbR.right) : 0, railR ? Math.round(railR.right) : 0, 0);
+        width = Math.max(320, window.innerWidth - left);
+        height = Math.max(240, window.innerHeight - top);
+      }
+      page.style.left = left + 'px';
+      page.style.top = top + 'px';
+      page.style.width = width + 'px';
+      page.style.height = height + 'px';
+      page.style.borderTopLeftRadius = left > 8 ? '12px' : '0px';
+    }
 
     function flushPendingCss() {
       if (state.cssTimer) {
@@ -43,19 +96,47 @@
     }
 
     function close() {
+      if (closed) return;
+      closed = true;
       flushPendingCss();
+      if (ro) {
+        try { ro.disconnect(); } catch {}
+        ro = null;
+      }
+      window.removeEventListener('resize', syncPageBounds);
       document.removeEventListener('keydown', onKeyDown, true);
-      if (backdrop.parentElement) backdrop.parentElement.removeChild(backdrop);
+      document.removeEventListener('click', onDocClick, true);
+      if (page.parentElement) page.parentElement.removeChild(page);
+      if (typeof ctx.onClose === 'function') ctx.onClose();
     }
 
     function onKeyDown(ev) {
-      if (ev.key === 'Escape') close();
+      if (ev.key !== 'Escape') return;
+      if (document.querySelector('[data-cb-root="reset-confirm-modal"]')) return;
+      close();
     }
 
-    backdrop.addEventListener('mousedown', function (ev) {
-      if (ev.target === backdrop) close();
-    });
+    function onDocClick(ev) {
+      if (closed) return;
+      var target = ev.target && ev.target.nodeType === 1 ? ev.target : (ev.target && ev.target.parentElement);
+      if (!target || page.contains(target)) return;
+      if (target.closest('[data-cb-root="reset-confirm-modal"], [data-cb-root="popover"]')) return;
+      var isSidebarItem = Boolean(target.closest('[data-app-action-sidebar-thread-row], .cb-run-item, .pv-sb-item'));
+      var railHit = target.closest('[data-app-navigation-rail="true"] button, [data-app-navigation-rail="true"] a');
+      var isOtherRailBtn = Boolean(
+        railHit &&
+        !railHit.closest('[data-cb-root="rail-btn"]') &&
+        !railHit.closest('[data-cb-root="new-window-btn"]')
+      );
+      if (isSidebarItem || isOtherRailBtn) {
+        close();
+      }
+    }
+
+    page.__cbCleanup = close;
     document.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('click', onDocClick, true);
+    window.addEventListener('resize', syncPageBounds);
 
     function applyPatch(patch) {
       Object.assign(state.settings, patch);
@@ -72,7 +153,7 @@
         if (!p || state.wpThumbs[p]) return;
         state.wpThumbs[p] = { loading: true, dataUrl: '', exists: true, error: '' };
         ctx.loadWallpaperThumbnail(p).then(function (res) {
-          if (!backdrop.isConnected) return;
+          if (closed || !page.isConnected) return;
           state.wpThumbs[p] = {
             loading: false,
             dataUrl: (res && res.dataUrl) || '',
@@ -178,27 +259,60 @@
 
       var dash = state.dashboard || { totals: {}, heatmap: [], models: [], recentSessions: [], rateLimits: null };
       var tot = dash.totals || {};
+      var models = Array.isArray(dash.models) ? dash.models : [];
+      var activeModel = state.selectedModel
+        ? (models.find(function (m) { return m.model === state.selectedModel; }) || null)
+        : null;
+      if (state.selectedModel && !activeModel) state.selectedModel = '';
+      var kpiSrc = activeModel || tot;
+
+      function toggleModelFilter(modelId) {
+        if (!modelId) return;
+        state.selectedModel = state.selectedModel === modelId ? '' : modelId;
+        render();
+      }
+
+      if (activeModel) {
+        body.appendChild(h('div', { className: 'cb-filter-bar', 'data-testid': 'cb-model-filter-bar' }, [
+          h('span', {
+            className: 'cb-filter-chip',
+            text: uiText(lang, '已筛选模型: ', 'Filtered by model: ') + (activeModel.shortModel || activeModel.model)
+          }),
+          h('button', {
+            type: 'button',
+            className: 'cb-filter-clear-btn',
+            'data-testid': 'cb-model-filter-clear',
+            onClick: function () { state.selectedModel = ''; render(); },
+            text: uiText(lang, '✕ 清除筛选', '✕ Clear')
+          })
+        ]));
+      }
+
+      var costSub = uiText(lang, '输出 ' + fmtTokens(kpiSrc.outputTokens || 0, unit), 'Output ' + fmtTokens(kpiSrc.outputTokens || 0, unit));
+      if ((kpiSrc.cacheSavedUsd || 0) > 0) {
+        costSub += ' · ' + uiText(lang, '省 ' + fmtMoney(kpiSrc.cacheSavedUsd, currency), 'Saved ' + fmtMoney(kpiSrc.cacheSavedUsd, currency));
+      }
 
       body.appendChild(h('div', { className: 'cb-kpi-grid' }, [
         h('div', { className: 'cb-card' }, [
           h('div', { className: 'cb-kpi-label', text: uiText(lang, '请求次数 / 会话', 'Requests / sessions') }),
-          h('div', { className: 'cb-kpi-value', text: String(tot.requests || 0) }),
-          h('div', { className: 'cb-kpi-sub', text: uiText(lang, (tot.sessions || 0) + ' 个本地会话', (tot.sessions || 0) + ' local threads') })
+          h('div', { className: 'cb-kpi-value', text: String(kpiSrc.requests || 0) }),
+          h('div', { className: 'cb-kpi-sub', text: uiText(lang, (kpiSrc.sessions || 0) + ' 个本地会话', (kpiSrc.sessions || 0) + ' local threads') })
         ]),
         h('div', { className: 'cb-card' }, [
           h('div', { className: 'cb-kpi-label', text: uiText(lang, '累计 Token', 'Total tokens') }),
-          h('div', { className: 'cb-kpi-value', text: fmtTokens(tot.totalTokens || 0, unit) }),
-          h('div', { className: 'cb-kpi-sub', text: uiText(lang, '平均速度 ' + (tot.avgTps != null ? tot.avgTps + ' tok/s' : '-'), 'Avg ' + (tot.avgTps != null ? tot.avgTps + ' tok/s' : '-')) })
+          h('div', { className: 'cb-kpi-value', text: fmtTokens(kpiSrc.totalTokens || 0, unit) }),
+          h('div', { className: 'cb-kpi-sub', text: uiText(lang, '平均速度 ' + (kpiSrc.avgTps != null ? kpiSrc.avgTps + ' tok/s' : '-'), 'Avg ' + (kpiSrc.avgTps != null ? kpiSrc.avgTps + ' tok/s' : '-')) })
         ]),
         h('div', { className: 'cb-card' }, [
           h('div', { className: 'cb-kpi-label', text: uiText(lang, '缓存命中率', 'Cache hit rate') }),
-          h('div', { className: 'cb-kpi-value', text: tot.cacheHitPercent != null ? tot.cacheHitPercent + '%' : '-' }),
-          h('div', { className: 'cb-kpi-sub', text: uiText(lang, '缓存读取 ' + fmtTokens(tot.cachedInputTokens || 0, unit), 'Cached ' + fmtTokens(tot.cachedInputTokens || 0, unit)) })
+          h('div', { className: 'cb-kpi-value', text: kpiSrc.cacheHitPercent != null ? kpiSrc.cacheHitPercent + '%' : '-' }),
+          h('div', { className: 'cb-kpi-sub', text: uiText(lang, '缓存读取 ' + fmtTokens(kpiSrc.cachedInputTokens || 0, unit), 'Cached ' + fmtTokens(kpiSrc.cachedInputTokens || 0, unit)) })
         ]),
         h('div', { className: 'cb-card' }, [
           h('div', { className: 'cb-kpi-label', text: uiText(lang, 'API 参考费用', 'Est. API cost') }),
-          h('div', { className: 'cb-kpi-value', text: fmtMoney(tot.costUsd || 0, currency) }),
-          h('div', { className: 'cb-kpi-sub', text: uiText(lang, '输出 ' + fmtTokens(tot.outputTokens || 0, unit), 'Output ' + fmtTokens(tot.outputTokens || 0, unit)) })
+          h('div', { className: 'cb-kpi-value', text: fmtMoney(kpiSrc.costUsd || 0, currency) }),
+          h('div', { className: 'cb-kpi-sub', text: costSub })
         ])
       ]));
 
@@ -211,19 +325,25 @@
           ])
         ]);
         var grid = h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px' } });
-        [['5 小时限额', '5-hour limit', rl.primary], ['每周限额', 'Weekly limit', rl.secondary]].forEach(function (pair) {
+        [['5 小时限额', '5-hour limit', rl.primary, false], ['每周限额', 'Weekly limit', rl.secondary, true]].forEach(function (pair) {
           var b = pair[2];
           if (!b) return;
-          var color = CB.quotaSemanticColor(b.remainingPercent, false);
           var reset = CB.fmtResetCountdown(b.resetsAtMs, lang);
+          var built = CB.buildQuotaBarWithPace
+            ? CB.buildQuotaBarWithPace(b, lang, pair[3])
+            : {
+                track: h('div', { className: 'cb-quota-bar-track' }, [
+                  h('div', { className: 'cb-quota-bar-fill', style: { width: b.remainingPercent + '%', background: CB.quotaSemanticColor(b.remainingPercent, false) } })
+                ]),
+                paceStrip: null
+              };
           grid.appendChild(h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } }, [
             h('div', { className: 'cb-stat-row', style: { padding: 0 } }, [
               h('span', { className: 'cb-stat-k', text: uiText(lang, pair[0], pair[1]) }),
               h('span', { className: 'cb-stat-v', text: uiText(lang, '剩余 ' + Math.round(b.remainingPercent) + '%', Math.round(b.remainingPercent) + '% left') + (reset ? ' · ' + reset : '') })
             ]),
-            h('div', { className: 'cb-quota-bar-track' }, [
-              h('div', { className: 'cb-quota-bar-fill', style: { width: b.remainingPercent + '%', background: color } })
-            ])
+            built.track,
+            built.paceStrip
           ]));
         });
         rlCard.appendChild(grid);
@@ -257,21 +377,132 @@
         ]));
       }
 
-      // Models breakdown
-      var models = Array.isArray(dash.models) ? dash.models : [];
+      // Compact 2-card split distribution + clickable Model Breakdown table
       if (models.length > 0) {
+        var DIST_COLORS = ['#3b82f6', '#10b981', '#8b5cf6', '#f59e0b', '#ec4899', '#06b6d4'];
+
+        function renderDonutCard(title, rawItems, totalVal, formatVal) {
+          var valid = rawItems.filter(function (x) { return x.value > 0; });
+          var sliced = valid.length <= 6
+            ? valid
+            : valid.slice(0, 5).concat([{
+                model: '',
+                label: uiText(lang, '其他', 'Other'),
+                value: valid.slice(5).reduce(function (a, b) { return a + b.value; }, 0),
+                pct: valid.slice(5).reduce(function (a, b) { return a + b.pct; }, 0)
+              }]);
+
+          var svgNs = 'http://www.w3.org/2000/svg';
+          var svg = document.createElementNS(svgNs, 'svg');
+          svg.setAttribute('class', 'cb-donut-svg');
+          svg.setAttribute('viewBox', '0 0 100 100');
+
+          var radius = 36;
+          var circ = 2 * Math.PI * radius;
+          var track = document.createElementNS(svgNs, 'circle');
+          track.setAttribute('cx', '50');
+          track.setAttribute('cy', '50');
+          track.setAttribute('r', String(radius));
+          track.setAttribute('fill', 'none');
+          track.setAttribute('stroke', 'var(--cb-secondary)');
+          track.setAttribute('stroke-width', '13');
+          svg.appendChild(track);
+
+          var accPct = 0;
+          var legend = h('div', { className: 'cb-dist-legend' });
+          sliced.forEach(function (it, i) {
+            var color = DIST_COLORS[i % DIST_COLORS.length];
+            var frac = totalVal > 0 ? Math.max(0, Math.min(1, it.value / totalVal)) : 0;
+            var isSelected = Boolean(state.selectedModel && it.model === state.selectedModel);
+            var isDimmed = Boolean(state.selectedModel && it.model !== state.selectedModel);
+
+            if (frac > 0.002) {
+              var seg = document.createElementNS(svgNs, 'circle');
+              seg.setAttribute('cx', '50');
+              seg.setAttribute('cy', '50');
+              seg.setAttribute('r', String(radius));
+              seg.setAttribute('fill', 'none');
+              seg.setAttribute('stroke', color);
+              seg.setAttribute('stroke-width', isSelected ? '15' : '13');
+              seg.setAttribute('stroke-dasharray', (frac * circ).toFixed(2) + ' ' + circ.toFixed(2));
+              seg.setAttribute('stroke-dashoffset', (-accPct * circ).toFixed(2));
+              seg.setAttribute('transform', 'rotate(-90 50 50)');
+              seg.style.opacity = isDimmed ? '0.32' : '1';
+              if (it.model) {
+                seg.style.cursor = 'pointer';
+                seg.addEventListener('click', function () { toggleModelFilter(it.model); });
+              }
+              svg.appendChild(seg);
+              accPct += frac;
+            }
+
+            var row = h('div', {
+              className: 'cb-dist-row',
+              'data-active': isSelected ? 'true' : 'false',
+              'data-dimmed': isDimmed ? 'true' : 'false',
+              title: it.model ? uiText(lang, '点击按此模型筛选', 'Click to filter by model') : null,
+              onClick: it.model ? function () { toggleModelFilter(it.model); } : null
+            }, [
+              h('span', { className: 'cb-dist-dot', style: { background: color } }),
+              h('span', { className: 'cb-dist-name', text: it.label }),
+              h('span', { className: 'cb-dist-val', text: Number(it.pct || 0).toFixed(1) + '% · ' + formatVal(it.value) })
+            ]);
+            legend.appendChild(row);
+          });
+
+          if (sliced.length === 0) {
+            legend.appendChild(h('div', { className: 'cb-kpi-sub', text: uiText(lang, '暂无统计数据', 'No data') }));
+          }
+
+          return h('div', { className: 'cb-card cb-dist-card' }, [
+            h('div', { className: 'cb-pop-head', style: { padding: '0 0 8px' } }, [
+              h('span', { className: 'cb-setting-title', text: title }),
+              h('span', { className: 'cb-kpi-sub', text: formatVal(totalVal) })
+            ]),
+            h('div', { className: 'cb-dist-body' }, [svg, legend])
+          ]);
+        }
+
+        var tokenItems = models.map(function (m) {
+          return { model: m.model, label: m.shortModel || m.model, value: m.totalTokens || 0, pct: m.sharePercent || 0 };
+        });
+        var costItems = models.slice().sort(function (a, b) { return (b.costUsd || 0) - (a.costUsd || 0); }).map(function (m) {
+          return { model: m.model, label: m.shortModel || m.model, value: m.costUsd || 0, pct: m.costSharePercent || 0 };
+        });
+
+        body.appendChild(h('div', { className: 'cb-dist-grid', 'data-testid': 'cb-dist-grid' }, [
+          renderDonutCard(uiText(lang, 'Token 分布', 'Token Distribution'), tokenItems, tot.totalTokens || 0, function (v) { return fmtTokens(v, unit); }),
+          renderDonutCard(uiText(lang, '费用分布', 'Cost Distribution'), costItems, tot.costUsd || 0, function (v) { return fmtMoney(v, currency); })
+        ]));
+
         var tbody = h('tbody', {}, models.map(function (m) {
-          return h('tr', {}, [
+          var tokTip = uiText(
+            lang,
+            '未缓存输入 ' + fmtTokens(m.inputTokens || 0, unit) + ' / 缓存读取 ' + fmtTokens(m.cachedInputTokens || 0, unit) + ' / 输出 ' + fmtTokens(m.outputTokens || 0, unit) + ' / 思考 ' + fmtTokens(m.thinkingTokens || 0, unit),
+            'Fresh in ' + fmtTokens(m.inputTokens || 0, unit) + ' / Cached ' + fmtTokens(m.cachedInputTokens || 0, unit) + ' / Out ' + fmtTokens(m.outputTokens || 0, unit) + ' / Reasoning ' + fmtTokens(m.thinkingTokens || 0, unit)
+          );
+          var costTip = m.cacheSavedUsd > 0
+            ? uiText(lang, '缓存预估节省 ' + fmtMoney(m.cacheSavedUsd, currency), 'Est. cache saved ' + fmtMoney(m.cacheSavedUsd, currency))
+            : null;
+          return h('tr', {
+            className: 'cb-table-row-clickable',
+            'data-active': state.selectedModel === m.model ? 'true' : 'false',
+            title: uiText(lang, '点击筛选该模型', 'Click to filter by model'),
+            onClick: function () { toggleModelFilter(m.model); }
+          }, [
             h('td', { style: { fontWeight: 600 }, text: m.shortModel || m.model }),
             h('td', { text: String(m.requests) }),
-            h('td', { text: fmtTokens(m.totalTokens, unit) + ' (' + m.sharePercent + '%)' }),
+            h('td', { title: tokTip, text: fmtTokens(m.totalTokens, unit) + ' (' + m.sharePercent + '%)' }),
             h('td', { text: m.cacheHitPercent != null ? m.cacheHitPercent + '%' : '-' }),
             h('td', { text: m.avgTps != null ? m.avgTps + ' tok/s' : '-' }),
-            h('td', { text: fmtMoney(m.costUsd, currency) })
+            h('td', { title: costTip, text: fmtMoney(m.costUsd, currency) })
           ]);
         }));
         body.appendChild(h('div', { className: 'cb-card' }, [
-          h('div', { className: 'cb-setting-title', style: { marginBottom: '8px' }, text: uiText(lang, '模型用量分布', 'Model Breakdown') }),
+          h('div', { className: 'cb-pop-head', style: { padding: '0 0 8px' } }, [
+            h('span', { className: 'cb-setting-title', text: uiText(lang, '模型用量明细', 'Model Breakdown') }),
+            h('span', { className: 'cb-kpi-sub', text: uiText(lang, '点击行联动筛选 · 悬停 Token 查看构成', 'Click row to filter · hover Token for split') })
+          ]),
           h('table', { className: 'cb-table' }, [
             h('thead', {}, h('tr', {}, [
               h('th', { text: uiText(lang, '模型', 'Model') }),
@@ -346,6 +577,27 @@
         ]),
         h('div', { className: 'cb-control-group' }, [
           mkSwitch(s.compactLayout, function (v) { applyPatch({ compactLayout: v }); })
+        ])
+      ]));
+
+      var themeChoices = (CB.THEME_PRESETS || [
+        { id: 'default', zh: '默认', en: 'Default', dot: 'linear-gradient(135deg,#64748b,#cbd5e1)' },
+        { id: 'warm-paper', zh: '暖纸', en: 'Warm Paper', dot: 'linear-gradient(135deg,#FAF7F2,#D97757)' },
+        { id: 'morandi', zh: '莫兰迪', en: 'Morandi', dot: 'linear-gradient(135deg,#EFF3F1,#5A7D7C)' },
+        { id: 'pixel-mascots', zh: '像素三玩偶', en: 'Pixel Mascots', dot: 'linear-gradient(135deg,#E06D53,#10A37F,#4285F4)' }
+      ]).map(function (t) {
+        return { value: t.id, label: uiText(lang, t.zh, t.en), dot: t.dot };
+      });
+      addItem('general', 'theme preset warm paper morandi pixel mascots 视觉 主题 暖纸 莫兰迪 像素 玩偶', h('div', { className: 'cb-setting-row', 'data-testid': 'cb-theme-preset-row' }, [
+        h('div', {}, [
+          h('div', { className: 'cb-setting-title', text: uiText(lang, '内置视觉主题预设', 'Visual theme preset') }),
+          h('div', { className: 'cb-setting-desc', text: uiText(lang, '一键切换暖纸、莫兰迪配色或输入框顶部像素三玩偶动效（自动适配深浅色）', 'Switch Warm Paper, Morandi palettes, or animated Pixel Mascots above the composer') })
+        ]),
+        h('div', { className: 'cb-control-group' }, [
+          mkSwatches(themeChoices, s.themePreset || 'default', function (v) {
+            if (ctx.onLivePreview) ctx.onLivePreview({ themePreset: v });
+            applyPatch({ themePreset: v });
+          })
         ])
       ]));
 
@@ -734,19 +986,21 @@
         ])
       ]));
 
-      addItem('effects', 'sidebar monitor unread badge 侧栏 任务监控 未读 标题', h('div', { className: 'cb-setting-row' }, [
+      addItem('effects', 'sidebar monitor unread badge keep read 侧栏 任务监控 未读 标题 已读保留', h('div', { className: 'cb-setting-row' }, [
         h('div', {}, [
           h('div', { className: 'cb-setting-title', text: uiText(lang, '侧栏顶部任务监控 & 未读栏目', 'Sidebar monitor & unread section') }),
-          h('div', { className: 'cb-setting-desc', text: uiText(lang, '在侧栏顶部置顶进行中/未读已完成任务，并在窗口标题显示未读数 (N)', 'Pin running & unread threads at sidebar top and show (N) in window title') })
+          h('div', { className: 'cb-setting-desc', text: uiText(lang, '在侧栏顶部置顶进行中/未读已完成任务，可选已读保留手动清理并在窗口标题显示未读数 (N)', 'Pin running & unread threads at sidebar top, optionally retain read items, and show (N) in title') })
         ]),
         h('div', { className: 'cb-control-group' }, [
           mkSwatches([
             { value: 'mon', label: uiText(lang, '监控分组', 'Monitor'), active: s.sidebarMonitorGroup, chip: true },
             { value: 'unread', label: uiText(lang, '未读栏目', 'Unread'), active: s.sidebarUnreadSection, chip: true },
+            { value: 'keepRead', label: uiText(lang, '已读保留', 'Keep read'), active: Boolean(s.sidebarKeepReadInMonitor), chip: true },
             { value: 'badge', label: uiText(lang, '标题未读(N)', 'Title (N)'), active: s.taskbarUnreadBadge, chip: true }
           ], '', function (v) {
             if (v === 'mon') applyPatch({ sidebarMonitorGroup: !s.sidebarMonitorGroup });
             if (v === 'unread') applyPatch({ sidebarUnreadSection: !s.sidebarUnreadSection });
+            if (v === 'keepRead') applyPatch({ sidebarKeepReadInMonitor: !s.sidebarKeepReadInMonitor });
             if (v === 'badge') applyPatch({ taskbarUnreadBadge: !s.taskbarUnreadBadge });
           })
         ])
@@ -826,9 +1080,16 @@
       ]));
 
       // --- 4. Custom CSS ---
+      var activePresetMeta = (CB.THEME_PRESETS || []).find(function (t) { return t.id === (s.themePreset || 'default'); });
+      var presetHint = s.themePreset && s.themePreset !== 'default' && activePresetMeta
+        ? uiText(lang, '当前预设「' + activePresetMeta.zh + '」，此处自定义 CSS 将叠加生效', 'Preset "' + activePresetMeta.en + '" is active; custom.css layers on top')
+        : '';
       var cssCard = h('div', { className: 'cb-card' }, [
         h('div', { className: 'cb-pop-head', style: { padding: '0 0 8px' } }, [
-          h('span', { className: 'cb-setting-title', text: uiText(lang, '自定义样式 (custom.css)', 'Custom CSS (custom.css)') }),
+          h('div', {}, [
+            h('span', { className: 'cb-setting-title', text: uiText(lang, '自定义样式 (custom.css)', 'Custom CSS (custom.css)') }),
+            presetHint && h('div', { className: 'cb-setting-desc', text: presetHint })
+          ]),
           mkSwitch(s.customCssEnabled, function (v) { applyPatch({ customCssEnabled: v }); })
         ]),
         (function () {
@@ -944,14 +1205,14 @@
       else state.refreshing = true;
       render();
       ctx.loadDashboard({ force: Boolean(force) }).then(function (dash) {
-        if (!backdrop.isConnected) return;
+        if (closed || !page.isConnected) return;
         state.loading = false;
         state.refreshing = false;
         if (dash) state.dashboard = dash;
         else if (!state.dashboard) state.error = 'empty';
         render();
       }).catch(function (err) {
-        if (!backdrop.isConnected) return;
+        if (closed || !page.isConnected) return;
         state.loading = false;
         state.refreshing = false;
         state.error = (err && err.message) || 'error';
@@ -960,58 +1221,88 @@
     }
 
     function render() {
-      var prevScrollEl = modal.querySelector('.cb-settings-content');
+      if (closed) return;
+      var sameTab = lastRenderedTab === state.tab;
+      var prevScrollEl = sameTab ? (page.querySelector('.cb-settings-content') || page.querySelector('.cb-page-content')) : null;
       var prevScrollTop = prevScrollEl ? prevScrollEl.scrollTop : 0;
+      lastRenderedTab = state.tab;
       var activeEl = document.activeElement;
       var activeTestId = activeEl && activeEl.getAttribute ? activeEl.getAttribute('data-testid') : '';
       var lang = state.settings.language || 'en';
-      modal.innerHTML = '';
-      modal.appendChild(h('div', { className: 'cb-modal-header' }, [
-        h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' } }, [
-          h('span', { className: 'cb-fab-dot' }),
-          h('strong', { text: 'Codex Beauty' }),
-          h('div', { className: 'cb-modal-tabs' }, [
-            h('button', {
+
+      page.innerHTML = '';
+      var headerWrap = h('div', { className: 'cb-page-header-wrap' }, [
+        h('div', { className: 'cb-page-header' }, [
+          h('div', { className: 'cb-page-title-wrap' }, [
+            h('div', { className: 'cb-page-icon' }, [h('span', { className: 'cb-fab-dot' })]),
+            h('h1', { className: 'cb-page-title', text: 'Codex Beauty' })
+          ]),
+          h('div', { className: 'cb-page-toolbar' }, [
+            h('div', { className: 'cb-page-tabs' }, [
+              h('button', {
+                type: 'button',
+                className: 'cb-page-tab',
+                'data-testid': 'cb-tab-overview',
+                'data-active': state.tab === 'overview' ? 'true' : 'false',
+                onClick: function () { state.tab = 'overview'; render(); },
+                text: uiText(lang, '用量概览', 'Usage Overview')
+              }),
+              h('button', {
+                type: 'button',
+                className: 'cb-page-tab',
+                'data-testid': 'cb-tab-settings',
+                'data-active': state.tab === 'settings' ? 'true' : 'false',
+                onClick: function () { state.tab = 'settings'; render(); },
+                text: uiText(lang, '外观与设置', 'Appearance & Settings')
+              })
+            ]),
+            state.tab === 'overview' && ctx.loadDashboard && h('button', {
               type: 'button',
-              className: 'cb-tab-btn',
-              'data-active': state.tab === 'overview' ? 'true' : 'false',
-              onClick: function () { state.tab = 'overview'; render(); },
-              text: uiText(lang, '用量概览', 'Usage Overview')
+              className: 'cb-btn',
+              style: { minWidth: '72px', height: '30px' },
+              disabled: state.refreshing,
+              onClick: function () { triggerLoad(true); },
+              text: state.refreshing ? uiText(lang, '刷新中...', 'Refreshing') : uiText(lang, '刷新', 'Refresh')
             }),
             h('button', {
               type: 'button',
-              className: 'cb-tab-btn',
-              'data-active': state.tab === 'settings' ? 'true' : 'false',
-              onClick: function () { state.tab = 'settings'; render(); },
-              text: uiText(lang, '外观与设置', 'Appearance & Settings')
+              className: 'cb-page-close-btn',
+              'data-testid': 'cb-page-close',
+              onClick: close,
+              text: uiText(lang, '← 返回', '← Back')
             })
           ])
-        ]),
-        h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '8px' } }, [
-          state.tab === 'overview' && ctx.loadDashboard && h('button', {
-            type: 'button',
-            className: 'cb-btn',
-            style: { minWidth: '72px', height: '28px' },
-            disabled: state.refreshing,
-            onClick: function () { triggerLoad(true); },
-            text: state.refreshing ? uiText(lang, '刷新中...', 'Refreshing') : uiText(lang, '刷新', 'Refresh')
-          }),
-          h('button', { type: 'button', className: 'cb-close-btn', onClick: close, text: '✕' })
         ])
-      ]));
+      ]);
+      page.appendChild(headerWrap);
 
-      var body = h('div', {
-        className: state.tab === 'settings' ? 'cb-modal-body cb-modal-body-settings' : 'cb-modal-body'
-      });
-      if (state.tab === 'overview') renderOverview(body);
-      else renderSettings(body);
-      modal.appendChild(body);
-      var nextScrollEl = modal.querySelector('.cb-settings-content');
-      if (nextScrollEl && prevScrollTop > 0) {
-        nextScrollEl.scrollTop = prevScrollTop;
+      var scrollEl = null;
+      if (state.tab === 'overview') {
+        var content = h('div', { className: 'cb-page-content' });
+        var inner = h('div', { className: 'cb-page-inner' });
+        renderOverview(inner);
+        content.appendChild(inner);
+        page.appendChild(content);
+        scrollEl = content;
+      } else {
+        var body = h('div', { className: 'cb-page-body-settings' });
+        renderSettings(body);
+        page.appendChild(body);
+        scrollEl = body.querySelector('.cb-settings-content');
       }
+
+      if (scrollEl) {
+        if (prevScrollTop > 0) scrollEl.scrollTop = prevScrollTop;
+        var syncScrolled = function () {
+          if (scrollEl.scrollTop > 2) headerWrap.setAttribute('data-scrolled', 'true');
+          else headerWrap.removeAttribute('data-scrolled');
+        };
+        syncScrolled();
+        scrollEl.addEventListener('scroll', syncScrolled, { passive: true });
+      }
+
       if (activeTestId === 'cb-settings-search') {
-        var refocus = modal.querySelector('[data-testid="cb-settings-search"]');
+        var refocus = page.querySelector('[data-testid="cb-settings-search"]');
         if (refocus && typeof refocus.focus === 'function') {
           try {
             refocus.focus();
@@ -1023,10 +1314,35 @@
     }
 
     render();
-    document.body.appendChild(backdrop);
+    document.body.appendChild(page);
+    syncPageBounds();
+
+    if (typeof ResizeObserver === 'function') {
+      ro = new ResizeObserver(syncPageBounds);
+      var surf = findMainSurfaceTarget();
+      var sbEl = document.querySelector('[data-sidebar-navigation-root]');
+      var railEl = document.querySelector('[data-app-navigation-rail="true"]');
+      if (surf) ro.observe(surf);
+      if (sbEl) ro.observe(sbEl);
+      if (railEl) ro.observe(railEl);
+      ro.observe(document.documentElement);
+    }
 
     triggerLoad(false);
+
+    return {
+      close: close,
+      setTab: function (nextTab) {
+        if (closed) return;
+        state.tab = nextTab === 'settings' ? 'settings' : 'overview';
+        render();
+      },
+      isOpen: function () {
+        return !closed && page.isConnected;
+      }
+    };
   }
 
   CB.openDashboardModal = openDashboardModal;
+  CB.openDashboardPage = openDashboardModal;
 })();

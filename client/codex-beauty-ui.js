@@ -212,6 +212,8 @@
         currency: 'USD',
         showFloatingTrigger: true,
         multiWindowActions: true,
+        themePreset: 'default',
+        sidebarKeepReadInMonitor: false,
         wallpaperEnabled: false,
         wallpaperPaths: [],
         wallpaperActivePath: '',
@@ -251,6 +253,10 @@
     baseStyleEl.id = 'codex-beauty-base-style';
     baseStyleEl.textContent = CB.STYLES_CSS;
     (document.head || document.documentElement).appendChild(baseStyleEl);
+
+    var themeStyleEl = document.createElement('style');
+    themeStyleEl.id = 'codex-beauty-theme-style';
+    (document.head || document.documentElement).appendChild(themeStyleEl);
 
     var customStyleEl = document.createElement('style');
     customStyleEl.id = 'codex-beauty-custom-style';
@@ -460,6 +466,8 @@
     });
     newWinBtn.addEventListener('mouseleave', hideRailTip);
 
+    var activePage = null;
+
     var railBtn = h('button', {
       type: 'button',
       className: 'cb-rail-btn',
@@ -467,7 +475,11 @@
       'aria-label': 'Codex Beauty',
       onClick: function () {
         hideRailTip();
-        openModal('overview');
+        if (activePage && activePage.isOpen()) {
+          activePage.close();
+        } else {
+          openModal('overview');
+        }
       }
     }, [createRailIconSvg()]);
 
@@ -535,6 +547,9 @@
       doc.style.setProperty('--cb-bubble-tint', tintVal);
       doc.style.setProperty('--cb-bubble-strength', (state.settings.userBubbleTintStrength || 22) + '%');
 
+      var presetId = enabled ? (state.settings.themePreset || 'default') : 'default';
+      doc.setAttribute('data-cb-theme', presetId);
+      themeStyleEl.textContent = presetId !== 'default' && CB.getThemePresetCss ? CB.getThemePresetCss(presetId) : '';
       customStyleEl.textContent = enabled && state.settings.customCssEnabled ? (state.customCss || '') : '';
       mountRailButton();
       syncWallpaper();
@@ -1049,13 +1064,22 @@
     }
 
     function openModal(initialTab) {
-      CB.openDashboardModal({
+      if (activePage && activePage.isOpen()) {
+        activePage.setTab(initialTab || 'overview');
+        return activePage;
+      }
+      railBtn.setAttribute('data-active', 'true');
+      activePage = CB.openDashboardModal({
         initialTab: initialTab || 'overview',
         dashboard: state.dashboard,
         settings: state.settings,
         customCss: state.customCss,
         getBeamPreview: function () { return state.beamPreview; },
         getSidebarPreview: function () { return state.sidebarPreview; },
+        onClose: function () {
+          activePage = null;
+          railBtn.removeAttribute('data-active');
+        },
         loadDashboard: function (opts) {
           return rpc('getDashboard', { force: Boolean(opts && opts.force) }, 5000).then(function (r) {
             if (r && r.dashboard) state.dashboard = r.dashboard;
@@ -1128,6 +1152,7 @@
           return loadWallpaperAsset(filePath, true);
         }
       });
+      return activePage;
     }
 
     function resolvePickedFilePath(file) {
@@ -1216,10 +1241,16 @@
     }
 
     var lastFooterHost = null;
+    var lastComposerFrame = null;
     function clearFooterHostAttrs(host) {
       if (!host) return;
       host.removeAttribute('data-cb-inline-row');
       host.removeAttribute('data-cb-singleline-host');
+    }
+    function clearComposerFrameAttrs(el) {
+      if (!el) return;
+      el.removeAttribute('data-cb-composer-frame');
+      el.removeAttribute('data-cb-working');
     }
 
     function syncAll() {
@@ -1229,8 +1260,11 @@
       var dom = findComposerElements();
 
       if (!s.enabled) {
+        if (activePage && activePage.isOpen()) activePage.close();
         clearFooterHostAttrs(lastFooterHost);
         lastFooterHost = null;
+        clearComposerFrameAttrs(lastComposerFrame);
+        lastComposerFrame = null;
         if (strip.parentElement) strip.parentElement.removeChild(strip);
         clearWallpaperLayer();
         effects.update({ showBeam: false, showQuotaHalo: false, active: false });
@@ -1243,8 +1277,14 @@
 
       if (CB.applyFontStyles) CB.applyFontStyles(s, true);
 
+      if (lastComposerFrame && lastComposerFrame !== dom.frame) {
+        clearComposerFrameAttrs(lastComposerFrame);
+        lastComposerFrame = null;
+      }
       if (dom.frame) {
         effects.attach(dom.frame);
+        dom.frame.setAttribute('data-cb-composer-frame', 'true');
+        lastComposerFrame = dom.frame;
       }
 
       if (lastFooterHost && lastFooterHost !== dom.footerHost) {
@@ -1318,6 +1358,9 @@
       var working = state.forceWorking != null
         ? Boolean(state.forceWorking)
         : Boolean(state.beamPreview || domWorking || snapWorking);
+      if (lastComposerFrame) {
+        lastComposerFrame.setAttribute('data-cb-working', working ? 'true' : 'false');
+      }
 
       effects.update({
         showBeam: Boolean(s.composerWorkingBeam),
@@ -1350,6 +1393,7 @@
         ? CB.syncSidebarMonitor({
             enabled: Boolean(s.sidebarMonitorGroup),
             showUnread: Boolean(s.sidebarUnreadSection),
+            keepReadInMonitor: Boolean(s.sidebarKeepReadInMonitor),
             beamEnabled: Boolean(s.sidebarRunningBeam),
             preview: state.sidebarPreview,
             currentThreadId: activeTid,
@@ -1413,6 +1457,7 @@
       var tid = detectCurrentThreadId();
       if (tid !== lastThreadId) {
         lastThreadId = tid;
+        if (activePage && activePage.isOpen()) activePage.close();
         if (tid && CB.markThreadRead) CB.markThreadRead(tid, '*');
         rpc('getThreadSnapshot', { threadId: tid }).then(function (snap) {
           if (disposed) return;
@@ -1558,14 +1603,19 @@
       if (CB.syncTaskbarBadge) CB.syncTaskbarBadge(0, false);
       if (CB.applyFontStyles) CB.applyFontStyles({}, false);
       if (CB.syncTurnStatsFooter) CB.syncTurnStatsFooter(null, {}, false);
+      if (activePage && activePage.isOpen()) activePage.close();
+      railBtn.removeAttribute('data-active');
       hideRailTip();
       clearFooterHostAttrs(lastFooterHost);
       lastFooterHost = null;
+      clearComposerFrameAttrs(lastComposerFrame);
+      lastComposerFrame = null;
       clearWallpaperLayer();
       if (strip.parentElement) strip.parentElement.removeChild(strip);
       if (newWinBtn.parentElement) newWinBtn.parentElement.removeChild(newWinBtn);
       if (railBtn.parentElement) railBtn.parentElement.removeChild(railBtn);
       if (baseStyleEl.parentElement) baseStyleEl.parentElement.removeChild(baseStyleEl);
+      if (themeStyleEl.parentElement) themeStyleEl.parentElement.removeChild(themeStyleEl);
       if (customStyleEl.parentElement) customStyleEl.parentElement.removeChild(customStyleEl);
       var leftovers = document.querySelectorAll('[data-cb-root], style[id^="codex-beauty"]');
       for (var i = 0; i < leftovers.length; i++) {
