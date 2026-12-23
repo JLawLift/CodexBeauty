@@ -230,9 +230,9 @@
       sidebarPreview: false,
       forceWorking: null
     };
-    var liveLimitsFetchedAt = 0;
     var lastRateLimitAttemptAt = 0;
     var liveRefreshPromise = null;
+    var legacyRateLimitBridge = true;
     var mountSyncTimer = 0;
     var autoRefreshTimer = 0;
     var cachedQueryClient = null;
@@ -605,11 +605,13 @@
           resolve(d.message);
         }
         window.addEventListener('message', onMsg);
-        Promise.resolve(window.electronBridge.sendMessageFromView({
-          type: 'mcp-request',
-          hostId: 'local',
-          request: { id: reqId, method: method, params: params || {} }
-        })).catch(function (err) {
+        Promise.resolve().then(function () {
+          return window.electronBridge.sendMessageFromView({
+            type: 'mcp-request',
+            hostId: 'local',
+            request: { id: reqId, method: method, params: params || {} }
+          });
+        }).catch(function (err) {
           if (settled) return;
           settled = true;
           cleanup();
@@ -702,32 +704,44 @@
         updatedAtMs: ts
       } : null;
 
-      var rc = result.rateLimitResetCredits || null;
-      var normalizedCredits = rc ? {
-        availableCount: Math.max(0, Number(rc.availableCount != null ? rc.availableCount : (Array.isArray(rc.credits) ? rc.credits.length : 0)) || 0),
-        credits: Array.isArray(rc.credits) ? rc.credits.map(function (c) {
-          var gSec = Number(c && c.grantedAt);
-          var eSec = Number(c && c.expiresAt);
+      return {
+        rateLimits: normalizedLimits,
+        resetCredits: normalizeResetCredits(result.rateLimitResetCredits || result.rate_limit_reset_credits, ts)
+      };
+    }
+
+    function normalizeResetCredits(rc, updatedAtMs) {
+      if (!rc) return null;
+      var rawCount = rc.availableCount ?? rc.available_count;
+      var credits = Array.isArray(rc.credits) ? rc.credits.filter(Boolean) : null;
+      var count = rawCount == null
+        ? (credits && credits.filter(function (c) { return !c.status || c.status === 'available'; }).length)
+        : Number(rawCount);
+      if (!Number.isFinite(count)) return null;
+      return {
+        availableCount: Math.max(0, count),
+        credits: credits ? credits.map(function (c) {
+          var gSec = Number(c.grantedAt ?? c.granted_at);
+          var eSec = Number(c.expiresAt ?? c.expires_at);
           return {
-            id: c && c.id,
-            resetType: c && c.resetType,
-            status: (c && c.status) || 'available',
-            title: (c && c.title) || '',
-            description: (c && c.description) || '',
+            id: c.id,
+            resetType: c.resetType ?? c.reset_type,
+            status: c.status || 'available',
+            title: c.title || '',
+            description: c.description || '',
             grantedAtMs: Number.isFinite(gSec) && gSec > 0 ? (gSec < 1e12 ? gSec * 1000 : gSec) : null,
             expiresAtMs: Number.isFinite(eSec) && eSec > 0 ? (eSec < 1e12 ? eSec * 1000 : eSec) : null
           };
         }) : [],
         loading: false,
         error: '',
-        fetchedAtMs: Date.now()
-      } : null;
-
-      return { rateLimits: normalizedLimits, resetCredits: normalizedCredits };
+        fetchedAtMs: updatedAtMs
+      };
     }
 
     function openCodexUsageSettings() {
       popovers.close();
+      if (activePage && activePage.isOpen()) activePage.close();
       try {
         window.postMessage({ type: 'navigate-to-route', path: '/settings/usage' }, '*');
       } catch {}
@@ -774,34 +788,48 @@
       return live || snapRl || null;
     }
 
-    function applyLiveRateLimits(limits, fetchedAt) {
+    function applyLiveRateLimits(limits) {
       if (!limits) return false;
       var curTs = (state.liveRateLimits && Number(state.liveRateLimits.updatedAtMs)) || 0;
       var nextTs = Number(limits.updatedAtMs) || Date.now();
       if (nextTs < curTs) return false;
       state.liveRateLimits = limits;
-      if (fetchedAt) liveLimitsFetchedAt = fetchedAt;
       return true;
+    }
+
+    function getCodexUsageQueries(qc) {
+      var cache = qc.getQueryCache();
+      var rates = cache.findAll({ queryKey: ['rate-limit-status'], type: 'active' });
+      var rate = rates.filter(function (q) {
+        return q.state.data && q.state.data.rate_limit;
+      }).sort(function (a, b) {
+        return b.state.dataUpdatedAt - a.state.dataUpdatedAt;
+      })[0] || rates.find(function (q) { return q.queryKey[1] !== 'image-generation'; });
+      var credits = cache.findAll({ queryKey: ['rate-limit-reset-credits'], exact: true, type: 'active' })[0];
+      return { rate: rate, credits: credits };
     }
 
     function syncCodexRateLimitQuery() {
       try {
         var qc = getCodexQueryClient();
         if (!qc) return false;
-        var list = qc.getQueryCache().findAll({ queryKey: ['rate-limit-status'] });
+        var queries = getCodexUsageQueries(qc);
+        var rate = queries.rate;
+        var details = queries.credits;
+        var rateTs = rate ? rate.state.dataUpdatedAt : 0;
+        var norm = normalizeLiveRateLimitsResult(rate && rate.state.data, rateTs);
+        var credits = norm.resetCredits;
+        if (details && (!credits || details.state.dataUpdatedAt >= credits.fetchedAtMs)) {
+          credits = normalizeResetCredits(details.state.data, details.state.dataUpdatedAt) || credits;
+        }
         var updated = false;
-        for (var i = 0; i < list.length; i++) {
-          var q = list[i];
-          var d = q && q.state && q.state.data;
-          var ts = (q && q.state && Number(q.state.dataUpdatedAt)) || 0;
-          if (!d || !d.rate_limit || ts <= lastQueryRateUpdatedAt) continue;
-          var norm = normalizeLiveRateLimitsResult(d, ts);
-          if (norm.rateLimits) {
-            lastQueryRateUpdatedAt = ts;
-            if (applyLiveRateLimits(norm.rateLimits, 0)) {
-              updated = true;
-            }
-          }
+        if (norm.rateLimits && rateTs > lastQueryRateUpdatedAt) {
+          lastQueryRateUpdatedAt = rateTs;
+          updated = applyLiveRateLimits(norm.rateLimits);
+        }
+        if (credits && credits.fetchedAtMs > ((state.resetCredits && state.resetCredits.fetchedAtMs) || 0)) {
+          state.resetCredits = credits;
+          updated = true;
         }
         return updated;
       } catch {
@@ -830,16 +858,62 @@
         {
           resetCredits: state.resetCredits,
           onRefresh: function () { return refreshLiveRateLimits(true); },
-          onConsume: function (creditId) { return consumeResetCard(creditId); },
+          onConsume: legacyRateLimitBridge ? consumeResetCard : null,
           onClosePopover: function () { popovers.close(); },
           onOpenCodexUsageSettings: openCodexUsageSettings
         }
       );
     }
 
+    function renderLiveUsage() {
+      syncAll();
+      if (popovers.isOpenKey('quota')) {
+        popovers.open('quota', quotaTrigger.btn, buildQuotaPopover());
+      }
+      if (activePage && activePage.refresh) activePage.refresh();
+    }
+
+    async function readLiveUsage(force) {
+      if (legacyRateLimitBridge) {
+        try {
+          var msg = await callCodexMcp('account/rateLimits/read', {}, 6000);
+          if (disposed) return;
+          if (msg && msg.error) throw new Error(msg.error.message || 'Could not read Codex usage');
+          var norm = normalizeLiveRateLimitsResult(msg && msg.result, Date.now());
+          if (norm.rateLimits) applyLiveRateLimits(norm.rateLimits);
+          if (!norm.resetCredits) throw new Error('Codex did not report reset credits');
+          state.resetCredits = norm.resetCredits;
+          return;
+        } catch (err) {
+          if (!/mcp-request.+not implemented in Electron/i.test(err.message)) throw err;
+          legacyRateLimitBridge = false;
+        }
+      }
+
+      var qc = getCodexQueryClient();
+      if (!qc) throw new Error('Codex usage cache unavailable');
+      var queries = getCodexUsageQueries(qc);
+      var rate = queries.rate;
+      var credits = queries.credits;
+      if (!rate && !credits) throw new Error('Codex usage query unavailable');
+      var requestedAt = Date.now();
+      var refreshes = [];
+      if (rate) refreshes.push(qc.refetchQueries({ queryKey: rate.queryKey, exact: true }, { throwOnError: true }));
+      if (credits && (force || !rate)) {
+        refreshes.push(qc.refetchQueries({ queryKey: credits.queryKey, exact: true }, { throwOnError: true }));
+      }
+      var results = await Promise.allSettled(refreshes);
+      if (disposed) return;
+      syncCodexRateLimitQuery();
+      if (!state.resetCredits || state.resetCredits.fetchedAtMs < requestedAt) {
+        var failure = results.find(function (result) { return result.status === 'rejected'; });
+        throw (failure && failure.reason) || new Error('Codex did not report reset credits');
+      }
+    }
+
     function refreshLiveRateLimits(force, maxAgeMs) {
       if (disposed) return Promise.resolve();
-      syncCodexRateLimitQuery();
+      if (syncCodexRateLimitQuery()) renderLiveUsage();
       if (!window.electronBridge || typeof window.electronBridge.sendMessageFromView !== 'function') {
         return Promise.resolve();
       }
@@ -850,45 +924,25 @@
         if (lastRateLimitAttemptAt > 0 && (now - lastRateLimitAttemptAt < Math.min(freshnessMs, 2500))) {
           return Promise.resolve();
         }
-        if (state.resetCredits && state.resetCredits.fetchedAtMs && (now - liveLimitsFetchedAt < freshnessMs)) {
+        if (state.resetCredits && state.resetCredits.fetchedAtMs && (now - state.resetCredits.fetchedAtMs < freshnessMs)) {
           return Promise.resolve();
         }
       }
       lastRateLimitAttemptAt = now;
-      if (force || popovers.isOpenKey('quota')) {
-        state.resetCredits = Object.assign({}, state.resetCredits || {}, { loading: true, error: '' });
-        if (popovers.isOpenKey('quota')) {
-          popovers.open('quota', quotaTrigger.btn, buildQuotaPopover());
-        }
-      }
-      liveRefreshPromise = callCodexMcp('account/rateLimits/read', {}, 6000).then(function (msg) {
-        liveRefreshPromise = null;
-        if (disposed) return;
-        if (msg && msg.error) {
-          state.resetCredits = Object.assign({}, state.resetCredits || {}, { loading: false, error: msg.error.message || 'error' });
-        } else {
-          var doneAt = Date.now();
-          var norm = normalizeLiveRateLimitsResult(msg && msg.result, doneAt);
-          liveLimitsFetchedAt = doneAt;
-          if (norm.rateLimits) applyLiveRateLimits(norm.rateLimits, doneAt);
-          if (norm.resetCredits) state.resetCredits = norm.resetCredits;
-          else state.resetCredits = Object.assign({}, state.resetCredits || {}, { loading: false, fetchedAtMs: doneAt });
-          syncAll();
-        }
-        if (popovers.isOpenKey('quota')) {
-          popovers.open('quota', quotaTrigger.btn, buildQuotaPopover());
-        }
-      }).catch(function (err) {
-        liveRefreshPromise = null;
+      state.resetCredits = Object.assign({}, state.resetCredits || {}, { loading: true, error: '' });
+      liveRefreshPromise = readLiveUsage(force).catch(function (err) {
         if (disposed) return;
         state.resetCredits = Object.assign({}, state.resetCredits || {}, {
-          loading: false,
           error: (err && err.message) || 'error'
         });
-        if (popovers.isOpenKey('quota')) {
-          popovers.open('quota', quotaTrigger.btn, buildQuotaPopover());
+      }).finally(function () {
+        liveRefreshPromise = null;
+        if (!disposed) {
+          state.resetCredits.loading = false;
+          renderLiveUsage();
         }
       });
+      if (force || popovers.isOpenKey('quota')) renderLiveUsage();
       return liveRefreshPromise;
     }
 
@@ -1076,6 +1130,18 @@
         customCss: state.customCss,
         getBeamPreview: function () { return state.beamPreview; },
         getSidebarPreview: function () { return state.sidebarPreview; },
+        getRateLimits: function () { return pickEffectiveRateLimits(); },
+        getResetCredits: function () { return state.resetCredits; },
+        onQuotaOpen: function () { void refreshLiveRateLimits(false, 4000); },
+        onRefreshResetCredits: function () { return refreshLiveRateLimits(true); },
+        useNativeResetSettings: function () { return !legacyRateLimitBridge; },
+        onConsumeResetCredit: function (creditId) {
+          return consumeResetCard(creditId).then(function (r) {
+            if (activePage && activePage.refresh) activePage.refresh();
+            return r;
+          });
+        },
+        onOpenCodexUsageSettings: openCodexUsageSettings,
         onClose: function () {
           activePage = null;
           railBtn.removeAttribute('data-active');
@@ -1541,12 +1607,7 @@
       if (d.method === 'account/rateLimits/updated') {
         var now = Date.now();
         var norm = normalizeLiveRateLimitsResult(d.params, now);
-        if (norm.rateLimits && applyLiveRateLimits(norm.rateLimits, 0)) {
-          syncAll();
-          if (popovers.isOpenKey('quota')) {
-            popovers.open('quota', quotaTrigger.btn, buildQuotaPopover());
-          }
-        }
+        if (norm.rateLimits && applyLiveRateLimits(norm.rateLimits)) renderLiveUsage();
         scheduleAutoRateLimitRefresh(350, 1500, false);
       } else if (
         d.method === 'turn/completed' ||
@@ -1559,7 +1620,7 @@
 
     function onFocusOrVisible() {
       if (disposed || document.visibilityState === 'hidden') return;
-      if (syncCodexRateLimitQuery()) syncAll();
+      if (syncCodexRateLimitQuery()) renderLiveUsage();
       scheduleAutoRateLimitRefresh(150, 3500, false);
     }
 
@@ -1578,7 +1639,7 @@
 
     var periodicRateLimitTimer = setInterval(function () {
       if (disposed) return;
-      if (syncCodexRateLimitQuery()) syncAll();
+      if (syncCodexRateLimitQuery()) renderLiveUsage();
       var intervalMs = document.visibilityState === 'hidden' ? 30000 : 12000;
       void refreshLiveRateLimits(false, intervalMs);
     }, 12000);

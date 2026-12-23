@@ -910,7 +910,7 @@
       badgeText = uiText(lang, '可用 ' + availableCount + ' 张', availableCount + ' available');
     } else if (rc && rc.error && !rc.fetchedAtMs) {
       badgeText = uiText(lang, '未同步', 'Unavailable');
-    } else if (rc) {
+    } else if (rc && rc.availableCount != null) {
       badgeText = uiText(lang, '暂无可用', '0 available');
     }
 
@@ -943,12 +943,12 @@
       if (expStr) metaParts.push(uiText(lang, '有效期至 ' + expStr, 'Expires ' + expStr));
       card.appendChild(h('div', { className: 'cb-reset-meta', text: metaParts.join(' · ') }));
     } else if (rc && availableCount > 0) {
-      card.appendChild(h('div', { className: 'cb-reset-meta', text: uiText(lang, '可立即重置当前 5 小时与每周额度计数', 'Reset your current 5-hour and weekly rate limits') }));
+      card.appendChild(h('div', { className: 'cb-reset-meta', text: uiText(lang, '已同步可用张数', 'Available count synced') }));
     } else if (isLoading) {
       card.appendChild(h('div', { className: 'cb-reset-meta', text: uiText(lang, '正在同步账号重置卡状态…', 'Syncing reset card status…') }));
     } else if (rc && rc.error) {
       card.appendChild(h('div', { className: 'cb-reset-meta', text: uiText(lang, '暂未能同步重置卡状态，点击 ↻ 重试或前往 Codex 设置查看', 'Unable to sync reset cards. Click ↻ or check Codex settings.') }));
-    } else if (rc) {
+    } else if (rc && rc.availableCount != null) {
       card.appendChild(h('div', { className: 'cb-reset-meta', text: uiText(lang, '当前账号暂无可用的额度重置卡', 'No rate-limit reset cards available') }));
     } else {
       card.appendChild(h('div', { className: 'cb-reset-meta', text: uiText(lang, '等待 Codex 客户端同步账号重置卡信息…', 'Waiting for Codex account reset card sync…') }));
@@ -982,7 +982,17 @@
         }
       }
 
-      if (availableCount > 0) {
+      if (availableCount > 0 && typeof opts.onConsume !== 'function' && typeof opts.onOpenCodexUsageSettings === 'function') {
+        actionHost.appendChild(h('button', {
+          type: 'button',
+          className: 'cb-reset-btn cb-reset-btn-primary',
+          text: uiText(lang, '前往 Codex 用量设置', 'Open Codex usage settings'),
+          onClick: function (ev) {
+            ev.stopPropagation();
+            opts.onOpenCodexUsageSettings();
+          }
+        }));
+      } else if (availableCount > 0) {
         actionHost.appendChild(h('div', { className: 'cb-reset-actions' }, [
           h('span', { style: { fontSize: '11px', color: 'var(--cb-muted)' }, text: uiText(lang, '点击后弹窗确认', 'Opens confirmation dialog') }),
           h('button', {

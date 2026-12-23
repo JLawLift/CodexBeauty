@@ -224,6 +224,157 @@
       return h('div', { className: 'cb-slider-wrap' }, [inputEl, valEl]);
     }
 
+    function renderQuotaTab(body) {
+      var lang = state.settings.language || 'en';
+      var dash = state.dashboard || {};
+      var rl = (ctx.getRateLimits && ctx.getRateLimits()) || dash.rateLimits || null;
+      var rc = (ctx.getResetCredits && ctx.getResetCredits()) || null;
+
+      var rlHeadRight = h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '8px' } }, [
+        rl && rl.planType && h('span', { className: 'cb-badge cb-badge-primary', text: String(rl.planType).toUpperCase() }),
+        typeof ctx.onRefreshResetCredits === 'function' && h('button', {
+          type: 'button',
+          className: 'cb-btn',
+          style: { minWidth: '64px', height: '28px' },
+          disabled: Boolean(rc && rc.loading),
+          onClick: function () { void ctx.onRefreshResetCredits(); },
+          text: (rc && rc.loading) ? uiText(lang, '刷新中…', 'Refreshing…') : uiText(lang, '刷新额度', 'Refresh')
+        })
+      ]);
+
+      var rlCard = h('div', { className: 'cb-card', 'data-testid': 'cb-quota-tab-limits' }, [
+        h('div', { className: 'cb-pop-head', style: { padding: '0 0 10px' } }, [
+          h('span', { className: 'cb-setting-title', text: uiText(lang, '当前账号限额状态', 'Current Codex Rate Limits') }),
+          rlHeadRight
+        ])
+      ]);
+
+      if (rl && (rl.primary || rl.secondary)) {
+        var grid = h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '14px' } });
+        [['5 小时限额', '5-hour limit', rl.primary, false], ['每周限额', 'Weekly limit', rl.secondary, true]].forEach(function (pair) {
+          var b = pair[2];
+          if (!b) return;
+          var reset = CB.fmtResetCountdown(b.resetsAtMs, lang);
+          var built = CB.buildQuotaBarWithPace
+            ? CB.buildQuotaBarWithPace(b, lang, pair[3])
+            : {
+                track: h('div', { className: 'cb-quota-bar-track' }, [
+                  h('div', { className: 'cb-quota-bar-fill', style: { width: b.remainingPercent + '%', background: CB.quotaSemanticColor(b.remainingPercent, false) } })
+                ]),
+                paceStrip: null
+              };
+          grid.appendChild(h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } }, [
+            h('div', { className: 'cb-stat-row', style: { padding: 0 } }, [
+              h('span', { className: 'cb-stat-k', text: uiText(lang, pair[0], pair[1]) }),
+              h('span', { className: 'cb-stat-v', text: uiText(lang, '剩余 ' + Math.round(b.remainingPercent) + '%', Math.round(b.remainingPercent) + '% left') + (reset ? ' · ' + reset : '') })
+            ]),
+            built.track,
+            built.paceStrip
+          ]));
+        });
+        rlCard.appendChild(grid);
+      } else {
+        rlCard.appendChild(h('div', {
+          className: 'cb-setting-desc',
+          text: uiText(lang, '暂无活跃额度采样，发送一条 Codex 消息或点击右上角「刷新额度」即可同步。', 'No rate-limit sample yet. Send a Codex message or click Refresh.')
+        }));
+      }
+      body.appendChild(rlCard);
+
+      var credits = (rc && Array.isArray(rc.credits)) ? rc.credits : [];
+      var availCredits = credits.filter(function (c) { return !c.status || c.status === 'available'; });
+      var availCount = rc && rc.availableCount != null ? Number(rc.availableCount) : availCredits.length;
+      var firstCredit = availCredits[0] || credits[0] || null;
+      var badgeCls = availCount > 0 ? 'cb-badge cb-badge-ok' : 'cb-badge';
+      var badgeTxt = (rc && rc.loading && rc.availableCount == null)
+        ? uiText(lang, '查询中…', 'Checking…')
+        : availCount > 0
+          ? uiText(lang, '可用 ' + availCount + ' 张', availCount + ' available')
+          : rc && rc.availableCount != null
+            ? uiText(lang, '暂无可用', '0 available')
+            : uiText(lang, '未同步', 'Unavailable');
+      var useNativeResetSettings = ctx.useNativeResetSettings && ctx.useNativeResetSettings();
+
+      function fmtExpiry(ms) {
+        if (!ms || !Number.isFinite(ms)) return '';
+        var d = new Date(ms);
+        if (!Number.isFinite(d.getTime())) return '';
+        return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0') +
+          ' ' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+      }
+
+      function locCardTitle(title) {
+        if (!title) return uiText(lang, '额度重置卡', 'Usage reset card');
+        if (lang === 'zh-CN' && /Full reset\s*\(Weekly\s*\+\s*5\s*hr\)/i.test(title)) {
+          return '全额重置（5 小时 + 每周）';
+        }
+        return title;
+      }
+
+      var resetCardBox = h('div', { className: 'cb-card', 'data-testid': 'cb-quota-tab-reset-card' }, [
+        h('div', { className: 'cb-pop-head', style: { padding: '0 0 8px' } }, [
+          h('div', { className: 'cb-reset-title' }, [
+            h('span', { className: 'cb-setting-title', text: uiText(lang, '额度重置卡', 'Rate-Limit Reset Cards') }),
+            typeof ctx.onRefreshResetCredits === 'function' && h('button', {
+              type: 'button',
+              className: 'cb-reset-refresh',
+              'data-testid': 'cb-quota-reset-refresh',
+              disabled: Boolean(rc && rc.loading),
+              title: uiText(lang, '刷新重置卡状态', 'Refresh reset cards'),
+              text: '↻',
+              onClick: function () { void ctx.onRefreshResetCredits(); }
+            })
+          ]),
+          h('span', { className: badgeCls, text: badgeTxt })
+        ]),
+        h('div', {
+          className: 'cb-setting-desc',
+          style: { marginBottom: availCount > 0 ? '10px' : '0' },
+          text: (rc && availCount > 0 && firstCredit)
+            ? [locCardTitle(firstCredit.title), fmtExpiry(firstCredit.expiresAtMs) ? uiText(lang, '有效期至 ' + fmtExpiry(firstCredit.expiresAtMs), 'Expires ' + fmtExpiry(firstCredit.expiresAtMs)) : ''].filter(Boolean).join(' · ')
+            : (rc && rc.error)
+              ? uiText(lang, '暂未能同步重置卡状态，点击 ↻ 重试或前往 Codex 设置查看。', 'Unable to sync reset cards. Click ↻ or check Codex settings.')
+              : rc && rc.loading
+                ? uiText(lang, '正在同步账号重置卡状态…', 'Syncing reset card status…')
+                : availCount > 0
+                  ? uiText(lang, '已同步可用张数。', 'Available count synced.')
+                  : rc && rc.availableCount != null
+                    ? uiText(lang, '当前账号暂无可用的额度重置卡。', 'No rate-limit reset cards available.')
+                    : uiText(lang, '等待 Codex 同步重置卡状态…', 'Waiting for Codex to report reset cards…')
+        }),
+        availCount > 0 && h('div', { className: 'cb-reset-actions' }, [
+          !useNativeResetSettings && h('span', { className: 'cb-setting-desc', text: uiText(lang, '点击后将弹出独立确认窗口，防止误触消耗', 'Opens a confirmation dialog before consuming') }),
+          h('button', {
+            type: 'button',
+            className: 'cb-btn cb-btn-primary',
+            disabled: useNativeResetSettings
+              ? typeof ctx.onOpenCodexUsageSettings !== 'function'
+              : typeof ctx.onConsumeResetCredit !== 'function',
+            onClick: function () {
+              if (useNativeResetSettings) {
+                ctx.onOpenCodexUsageSettings();
+                return;
+              }
+              var exp = firstCredit ? fmtExpiry(firstCredit.expiresAtMs) : '';
+              CB.openResetConfirmModal({
+                lang: lang,
+                creditId: firstCredit && firstCredit.id,
+                cardTitle: locCardTitle(firstCredit && firstCredit.title),
+                expiryText: exp ? uiText(lang, '有效期至 ' + exp, 'Expires ' + exp) : '',
+                availableCount: availCount,
+                onConsume: ctx.onConsumeResetCredit,
+                onOpenCodexUsageSettings: ctx.onOpenCodexUsageSettings
+              });
+            },
+            text: useNativeResetSettings
+              ? uiText(lang, '前往 Codex 用量设置', 'Open Codex usage settings')
+              : uiText(lang, '使用重置卡', 'Use reset card')
+          })
+        ])
+      ]);
+      body.appendChild(resetCardBox);
+    }
+
     function renderOverview(body) {
       var lang = state.settings.language || 'en';
       var unit = state.settings.numberUnit || 'intl';
@@ -1220,6 +1371,14 @@
       });
     }
 
+    function switchOuterTab(nextTab) {
+      var resolved = nextTab === 'settings' || nextTab === 'quota' ? nextTab : 'overview';
+      if (state.tab === resolved) return;
+      state.tab = resolved;
+      render();
+      if (resolved === 'quota' && ctx.onQuotaOpen) ctx.onQuotaOpen();
+    }
+
     function render() {
       if (closed) return;
       var sameTab = lastRenderedTab === state.tab;
@@ -1244,15 +1403,23 @@
                 className: 'cb-page-tab',
                 'data-testid': 'cb-tab-overview',
                 'data-active': state.tab === 'overview' ? 'true' : 'false',
-                onClick: function () { state.tab = 'overview'; render(); },
+                onClick: function () { switchOuterTab('overview'); },
                 text: uiText(lang, '用量概览', 'Usage Overview')
+              }),
+              h('button', {
+                type: 'button',
+                className: 'cb-page-tab',
+                'data-testid': 'cb-tab-quota',
+                'data-active': state.tab === 'quota' ? 'true' : 'false',
+                onClick: function () { switchOuterTab('quota'); },
+                text: uiText(lang, '额度', 'Quota')
               }),
               h('button', {
                 type: 'button',
                 className: 'cb-page-tab',
                 'data-testid': 'cb-tab-settings',
                 'data-active': state.tab === 'settings' ? 'true' : 'false',
-                onClick: function () { state.tab = 'settings'; render(); },
+                onClick: function () { switchOuterTab('settings'); },
                 text: uiText(lang, '外观与设置', 'Appearance & Settings')
               })
             ]),
@@ -1277,10 +1444,11 @@
       page.appendChild(headerWrap);
 
       var scrollEl = null;
-      if (state.tab === 'overview') {
+      if (state.tab !== 'settings') {
         var content = h('div', { className: 'cb-page-content' });
         var inner = h('div', { className: 'cb-page-inner' });
-        renderOverview(inner);
+        if (state.tab === 'quota') renderQuotaTab(inner);
+        else renderOverview(inner);
         content.appendChild(inner);
         page.appendChild(content);
         scrollEl = content;
@@ -1329,13 +1497,16 @@
     }
 
     triggerLoad(false);
+    if (state.tab === 'quota' && ctx.onQuotaOpen) ctx.onQuotaOpen();
 
     return {
       close: close,
       setTab: function (nextTab) {
         if (closed) return;
-        state.tab = nextTab === 'settings' ? 'settings' : 'overview';
-        render();
+        switchOuterTab(nextTab);
+      },
+      refresh: function () {
+        if (!closed) render();
       },
       isOpen: function () {
         return !closed && page.isConnected;
