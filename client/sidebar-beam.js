@@ -701,6 +701,8 @@
   }
 
   CB.markThreadRead = markThreadRead;
+  CB.resolveSidebarStops = resolveStops;
+  CB.createSidebarBeamLayer = createBeamLayer;
   CB.syncSidebarBeams = syncSidebarBeams;
   CB.syncSidebarMonitor = syncSidebarMonitor;
   CB.disposeSidebarUi = disposeSidebarUi;

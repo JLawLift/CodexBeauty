@@ -8,7 +8,7 @@ import { buildClientBundle } from '../lib/bundle.mjs';
 import { buildCleanLaunchEnv, resolveCodexDesktopExe } from '../bin/codex-beauty.mjs';
 import { createCodexDataService, stripExtendedPath } from '../lib/codex-data.mjs';
 import { createRpcHandler } from '../lib/host.mjs';
-import { estimateCacheSavingsUsd, estimateUsageCostUsd, formatMoney, formatTokens } from '../lib/pricing.mjs';
+import { estimateCacheSavingsUsd, estimateUsageCostUsd, formatMoney, formatTokens, getPricingTable } from '../lib/pricing.mjs';
 import { startPreviewServer } from '../lib/preview-server.mjs';
 import { createSettingsStore, DEFAULT_SETTINGS } from '../lib/settings.mjs';
 import { createWallpaperService } from '../lib/wallpaper.mjs';
@@ -47,6 +47,10 @@ function testPricingAndAccounting() {
   assert.equal(formatTokens(25000, 'zh'), '2.5万');
   assert.equal(formatMoney(1, 'USD'), '$1.00');
   assert.equal(stripExtendedPath('\\\\?\\C:\\Users\\test'), 'C:\\Users\\test');
+  const pt = getPricingTable();
+  assert.ok(Array.isArray(pt) && pt.length > 0, 'getPricingTable must return model rates');
+  assert.equal(typeof pt[0].label, 'string');
+  assert.equal(typeof pt[0].cacheDiscountPercent, 'number');
   console.log('[PASS] Pricing & OpenAI token accounting verified');
 }
 
@@ -66,6 +70,7 @@ function testSettingsPersistence() {
     assert.equal(initial.wallpaperFit, 'cover');
     assert.equal(initial.themePreset, 'default');
     assert.equal(initial.sidebarKeepReadInMonitor, false);
+    assert.equal(initial.sidebarHideNativeSpinner, false);
 
     // Mutating returned array must not affect cached store or DEFAULT_SETTINGS
     initial.wallpaperPaths.push('C:\\mutated.png');
@@ -92,6 +97,8 @@ function testSettingsPersistence() {
       userBubbleTintStrength: 40,
       sidebarMonitorGroup: false,
       sidebarKeepReadInMonitor: true,
+      sidebarHideNativeSpinner: true,
+      sidebarRunningBeamPalette: 'sync',
       themePreset: 'pixel-mascots',
       uiFontFamily: '"Inter"; evil{}',
       uiFontWeight: '500'
@@ -100,6 +107,8 @@ function testSettingsPersistence() {
     assert.equal(updated.composerWorkingBeamSpeed, 165);
     assert.equal(updated.sidebarMonitorGroup, false);
     assert.equal(updated.sidebarKeepReadInMonitor, true);
+    assert.equal(updated.sidebarHideNativeSpinner, true);
+    assert.equal(updated.sidebarRunningBeamPalette, 'sync');
     assert.equal(updated.themePreset, 'pixel-mascots');
     assert.equal(updated.uiFontFamily, '"Inter" evil');
     assert.equal(updated.uiFontWeight, '500');
@@ -143,6 +152,7 @@ function testRealCodexData() {
   const dash = svc.getDashboardSummary({ force: true });
   assert.equal(dash.heatmap.length, 371, '53-week heatmap must contain 371 days');
   assert.ok(dash.totals.sessions > 0, 'Dashboard should count local sessions');
+  assert.ok(Array.isArray(dash.pricingTable) && dash.pricingTable.length > 0, 'Dashboard must include pricingTable');
   assert.equal(typeof dash.totals.cacheSavedUsd, 'number');
   if (dash.models.length > 0) {
     const m0 = dash.models[0];

@@ -214,6 +214,7 @@
         multiWindowActions: true,
         themePreset: 'default',
         sidebarKeepReadInMonitor: false,
+        sidebarHideNativeSpinner: false,
         wallpaperEnabled: false,
         wallpaperPaths: [],
         wallpaperActivePath: '',
@@ -403,13 +404,32 @@
       railTip = null;
     }
 
-    function openInNewWindow(routePath) {
+    async function openInNewWindow(routePath) {
       var targetPath = typeof routePath === 'string' && routePath.trim() ? routePath.trim() : '/';
-      if (window.electronBridge && typeof window.electronBridge.sendMessageFromView === 'function') {
-        Promise.resolve(window.electronBridge.sendMessageFromView({
-          type: 'open-in-new-window',
-          path: targetPath
-        })).catch(function () {});
+      try {
+        var scripts = Array.from(document.querySelectorAll('script[type="module"][src]')).reverse();
+        for (var i = 0; i < scripts.length; i++) {
+          var module = await import(scripts[i].src);
+          var cache = module.__webpack_require__ && module.__webpack_require__.c;
+          if (!cache) continue;
+          var entries = Object.values(cache);
+          for (var j = 0; j < entries.length; j++) {
+            var exports = entries[j].exports;
+            if (!exports || !Object.prototype.hasOwnProperty.call(exports, 'appServices')) continue;
+            var desktop = exports.appServices && exports.appServices.desktopApplication;
+            if (desktop && typeof desktop.openInNewWindow === 'function') {
+              await desktop.openInNewWindow({ path: targetPath });
+              return;
+            }
+          }
+        }
+        if (window.electronBridge && typeof window.electronBridge.sendMessageFromView === 'function') {
+          await window.electronBridge.sendMessageFromView({ type: 'open-in-new-window', path: targetPath });
+          return;
+        }
+        throw new Error('Desktop window service is unavailable');
+      } catch (error) {
+        console.error('[Codex Beauty] Failed to open a new window:', error);
       }
     }
 
@@ -442,9 +462,15 @@
       hideRailTip();
       var r = anchor.getBoundingClientRect();
       railTip = h('div', { className: 'cb-rail-tip', 'data-cb-root': 'rail-tip', text: labelText });
-      railTip.style.left = Math.round(r.right + 10) + 'px';
-      railTip.style.top = Math.round(r.top + r.height / 2) + 'px';
-      railTip.style.transform = 'translateY(-50%)';
+      if (anchor.classList.contains('cb-rail-btn-titlebar')) {
+        railTip.style.left = Math.round(r.left + r.width / 2) + 'px';
+        railTip.style.top = Math.round(r.bottom + 6) + 'px';
+        railTip.style.transform = 'translateX(-50%)';
+      } else {
+        railTip.style.left = Math.round(r.right + 10) + 'px';
+        railTip.style.top = Math.round(r.top + r.height / 2) + 'px';
+        railTip.style.transform = 'translateY(-50%)';
+      }
       document.body.appendChild(railTip);
     }
 
@@ -478,7 +504,7 @@
         if (activePage && activePage.isOpen()) {
           activePage.close();
         } else {
-          openModal('overview');
+          openModal();
         }
       }
     }, [createRailIconSvg()]);
@@ -500,12 +526,17 @@
         return;
       }
       var rail = document.querySelector('[data-app-navigation-rail="true"]');
-      if (rail) {
-        var navList = rail.querySelector('[data-appearance]') || rail.children[1] || rail;
-        newWinBtn.classList.remove('cb-rail-btn-fallback');
-        railBtn.classList.remove('cb-rail-btn-fallback');
+      var sidebarTrigger = rail ? null : document.querySelector('[data-app-shell-sidebar-trigger="true"]');
+      var titlebarControls = sidebarTrigger && sidebarTrigger.parentElement;
+      var navList = rail ? (rail.querySelector('[data-appearance]') || rail.children[1] || rail) : titlebarControls;
+      newWinBtn.classList.toggle('cb-rail-btn-titlebar', Boolean(titlebarControls));
+      railBtn.classList.toggle('cb-rail-btn-titlebar', Boolean(titlebarControls));
+      railBtn.classList.toggle('cb-rail-btn-fallback', !navList);
+      if (navList) {
         if (showNewWin) {
-          if (newWinBtn.parentElement !== navList) navList.appendChild(newWinBtn);
+          if (newWinBtn.parentElement !== navList) {
+            navList.insertBefore(newWinBtn, railBtn.parentElement === navList ? railBtn : null);
+          }
         } else if (newWinBtn.parentElement) {
           newWinBtn.parentElement.removeChild(newWinBtn);
         }
@@ -514,7 +545,6 @@
         }
       } else if (document.body) {
         if (newWinBtn.parentElement) newWinBtn.parentElement.removeChild(newWinBtn);
-        railBtn.classList.add('cb-rail-btn-fallback');
         if (railBtn.parentElement !== document.body) {
           document.body.appendChild(railBtn);
         }
@@ -537,6 +567,7 @@
       doc.classList.toggle('cb-dark', detectThemeDark());
       doc.classList.toggle('cb-compact', enabled && Boolean(state.settings.compactLayout));
       doc.classList.toggle('cb-bubble-tint', enabled && Boolean(state.settings.userBubbleTintEnabled));
+      doc.classList.toggle('cb-hide-sb-spinner', enabled && Boolean(state.settings.sidebarRunningBeam && state.settings.sidebarHideNativeSpinner));
 
       var preset = state.settings.userBubbleTintPreset || 'accent';
       var tintVal = preset === 'accent'
@@ -1119,12 +1150,12 @@
 
     function openModal(initialTab) {
       if (activePage && activePage.isOpen()) {
-        activePage.setTab(initialTab || 'overview');
+        if (initialTab) activePage.setTab(initialTab);
         return activePage;
       }
       railBtn.setAttribute('data-active', 'true');
       activePage = CB.openDashboardModal({
-        initialTab: initialTab || 'overview',
+        initialTab: initialTab,
         dashboard: state.dashboard,
         settings: state.settings,
         customCss: state.customCss,
@@ -1132,6 +1163,7 @@
         getSidebarPreview: function () { return state.sidebarPreview; },
         getRateLimits: function () { return pickEffectiveRateLimits(); },
         getResetCredits: function () { return state.resetCredits; },
+        getSnapshot: function () { return state.snapshot; },
         onQuotaOpen: function () { void refreshLiveRateLimits(false, 4000); },
         onRefreshResetCredits: function () { return refreshLiveRateLimits(true); },
         useNativeResetSettings: function () { return !legacyRateLimitBridge; },
@@ -1147,8 +1179,15 @@
           railBtn.removeAttribute('data-active');
         },
         loadDashboard: function (opts) {
-          return rpc('getDashboard', { force: Boolean(opts && opts.force) }, 5000).then(function (r) {
-            if (r && r.dashboard) state.dashboard = r.dashboard;
+          return rpc('getDashboard', {
+            force: Boolean(opts && opts.force),
+            usage: opts && opts.usage
+          }, 15000).then(function (r) {
+            if (r && r.dashboard) {
+              var dashboard = Object.assign({}, r.dashboard);
+              delete dashboard.usage;
+              state.dashboard = dashboard;
+            }
             return r && r.dashboard;
           });
         },
@@ -1439,6 +1478,10 @@
         haloMono: s.composerQuotaHaloTone === 'monochrome'
       });
 
+      var effectiveSbPalette = s.sidebarRunningBeamPalette === 'sync'
+        ? (s.composerWorkingBeamPalette || 'gemini')
+        : (s.sidebarRunningBeamPalette || 'gemini');
+
       CB.syncSidebarBeams({
         enabled: Boolean(s.sidebarRunningBeam),
         showUnreadDots: Boolean(s.sidebarUnreadSection),
@@ -1447,7 +1490,7 @@
         runningThreads: snap.runningThreads || [],
         unreadThreads: snap.unreadThreads || [],
         style: s.sidebarRunningBeamStyle || 'sweep',
-        palette: s.sidebarRunningBeamPalette || 'gemini',
+        palette: effectiveSbPalette,
         quotaTone: quotaTone,
         speed: s.sidebarRunningBeamSpeed || 100,
         language: s.language || 'en',
@@ -1466,7 +1509,7 @@
             runningThreads: snap.runningThreads || [],
             unreadThreads: snap.unreadThreads || [],
             style: s.sidebarRunningBeamStyle || 'sweep',
-            palette: s.sidebarRunningBeamPalette || 'gemini',
+            palette: effectiveSbPalette,
             quotaTone: quotaTone,
             speed: s.sidebarRunningBeamSpeed || 100,
             language: s.language || 'en',
@@ -1664,6 +1707,7 @@
       if (CB.syncTaskbarBadge) CB.syncTaskbarBadge(0, false);
       if (CB.applyFontStyles) CB.applyFontStyles({}, false);
       if (CB.syncTurnStatsFooter) CB.syncTurnStatsFooter(null, {}, false);
+      document.documentElement.classList.remove('cb-hide-sb-spinner');
       if (activePage && activePage.isOpen()) activePage.close();
       railBtn.removeAttribute('data-active');
       hideRailTip();

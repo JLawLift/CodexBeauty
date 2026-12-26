@@ -13,9 +13,36 @@
       else if (existingPage.parentElement) existingPage.parentElement.removeChild(existingPage);
     }
 
+    var OUTER_TABS = ['overview', 'requests', 'errors', 'quota', 'pricing', 'settings'];
+    var SETTINGS_CATS = ['general', 'beams', 'features', 'system'];
+    var PAGE_TAB_KEY = 'cb_page_tab_v1';
+    var SETTINGS_CAT_KEY = 'cb_settings_cat_v1';
+    var USAGE_RANGE_KEY = 'cb_usage_range_v1';
+    var USAGE_RANGES = ['weeklyQuota', 'today', '24h', 'yesterday', 'week', 'month', '30d', 'all'];
+
+    function readSavedKey(key, allowed, fallback) {
+      try {
+        var v = localStorage.getItem(key);
+        return v && allowed.indexOf(v) !== -1 ? v : fallback;
+      } catch (_e) {
+        return fallback;
+      }
+    }
+
+    function saveKey(key, val) {
+      try {
+        localStorage.setItem(key, val);
+      } catch (_e) {}
+    }
+
+    var initOuterTab = OUTER_TABS.indexOf(ctx.initialTab) !== -1
+      ? ctx.initialTab
+      : readSavedKey(PAGE_TAB_KEY, OUTER_TABS, 'overview');
+    var initSettingsCat = readSavedKey(SETTINGS_CAT_KEY, SETTINGS_CATS, 'general');
+
     var state = {
-      tab: ctx.initialTab || 'overview',
-      settingsTab: 'general',
+      tab: initOuterTab,
+      settingsTab: initSettingsCat,
       settingsSearch: '',
       dashboard: ctx.dashboard || null,
       loading: !ctx.dashboard,
@@ -27,7 +54,12 @@
       cssDirty: false,
       beamPreview: Boolean(ctx.getBeamPreview && ctx.getBeamPreview()),
       sidebarPreview: Boolean(ctx.getSidebarPreview && ctx.getSidebarPreview()),
-      selectedModel: '',
+      usage: null,
+      usageQuery: { range: readSavedKey(USAGE_RANGE_KEY, USAGE_RANGES, 'weeklyQuota'), model: '', project: null },
+      usageDisplay: { heatmap: 'tokens', project: 'tokens', expanded: false },
+      configBusy: false,
+      configFeedback: null,
+      rerenderSettingsBody: null,
       wpPicking: false,
       wpError: '',
       wpThumbs: {}
@@ -113,6 +145,14 @@
     function onKeyDown(ev) {
       if (ev.key !== 'Escape') return;
       if (document.querySelector('[data-cb-root="reset-confirm-modal"]')) return;
+      var ae = document.activeElement;
+      if (ae && ae.getAttribute && ae.getAttribute('data-testid') === 'cb-settings-search' && state.settingsSearch && !ev.isComposing) {
+        ev.preventDefault();
+        state.settingsSearch = '';
+        ae.value = '';
+        if (typeof state.rerenderSettingsBody === 'function') state.rerenderSettingsBody();
+        return;
+      }
       close();
     }
 
@@ -375,298 +415,59 @@
       body.appendChild(resetCardBox);
     }
 
-    function renderOverview(body) {
+    function renderPricingTab(body) {
       var lang = state.settings.language || 'en';
-      var unit = state.settings.numberUnit || 'intl';
       var currency = state.settings.currency || 'USD';
+      var dash = state.dashboard || {};
+      var rows = Array.isArray(dash.pricingTable) ? dash.pricingTable : [];
 
-      if (state.loading && !state.dashboard) {
-        body.appendChild(h('div', { className: 'cb-card', text: uiText(lang, '正在加载 ~/.codex 用量数据...', 'Loading ~/.codex telemetry...') }));
-        return;
-      }
-
-      if (state.error && !state.dashboard) {
-        body.appendChild(h('div', {
-          className: 'cb-card',
-          'data-testid': 'cb-dashboard-error',
-          style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }
-        }, [
+      var card = h('div', { className: 'cb-card', 'data-testid': 'cb-pricing-tab-card' }, [
+        h('div', { className: 'cb-pop-head', style: { padding: '0 0 10px' } }, [
           h('div', {}, [
-            h('div', { className: 'cb-setting-title', text: uiText(lang, '无法获取用量统计', 'Unable to load usage statistics') }),
-            h('div', {
-              className: 'cb-setting-desc',
-              text: uiText(lang, '未连接到 Codex Beauty 后台守护进程（或连接已断开）。请双击桌面「Codex Beauty」快捷方式启动后重试。', 'Daemon is not connected. Launch via the "Codex Beauty" shortcut and retry.')
-            })
+            h('div', { className: 'cb-setting-title', text: uiText(lang, '模型 API 参考价格（每 1M Tokens）', 'Model Reference Pricing (per 1M tokens)') }),
+            h('div', { className: 'cb-setting-desc', text: uiText(lang, '与费用核算使用同一套单价表，按当前所选币种实时换算', 'Single pricing source shared with session and overview cost estimates') })
           ]),
-          h('button', {
-            type: 'button',
-            className: 'cb-btn cb-btn-primary',
-            onClick: function () { triggerLoad(true); },
-            text: uiText(lang, '重试加载', 'Retry')
-          })
-        ]));
-        return;
-      }
-
-      var dash = state.dashboard || { totals: {}, heatmap: [], models: [], recentSessions: [], rateLimits: null };
-      var tot = dash.totals || {};
-      var models = Array.isArray(dash.models) ? dash.models : [];
-      var activeModel = state.selectedModel
-        ? (models.find(function (m) { return m.model === state.selectedModel; }) || null)
-        : null;
-      if (state.selectedModel && !activeModel) state.selectedModel = '';
-      var kpiSrc = activeModel || tot;
-
-      function toggleModelFilter(modelId) {
-        if (!modelId) return;
-        state.selectedModel = state.selectedModel === modelId ? '' : modelId;
-        render();
-      }
-
-      if (activeModel) {
-        body.appendChild(h('div', { className: 'cb-filter-bar', 'data-testid': 'cb-model-filter-bar' }, [
-          h('span', {
-            className: 'cb-filter-chip',
-            text: uiText(lang, '已筛选模型: ', 'Filtered by model: ') + (activeModel.shortModel || activeModel.model)
-          }),
-          h('button', {
-            type: 'button',
-            className: 'cb-filter-clear-btn',
-            'data-testid': 'cb-model-filter-clear',
-            onClick: function () { state.selectedModel = ''; render(); },
-            text: uiText(lang, '✕ 清除筛选', '✕ Clear')
-          })
-        ]));
-      }
-
-      var costSub = uiText(lang, '输出 ' + fmtTokens(kpiSrc.outputTokens || 0, unit), 'Output ' + fmtTokens(kpiSrc.outputTokens || 0, unit));
-      if ((kpiSrc.cacheSavedUsd || 0) > 0) {
-        costSub += ' · ' + uiText(lang, '省 ' + fmtMoney(kpiSrc.cacheSavedUsd, currency), 'Saved ' + fmtMoney(kpiSrc.cacheSavedUsd, currency));
-      }
-
-      body.appendChild(h('div', { className: 'cb-kpi-grid' }, [
-        h('div', { className: 'cb-card' }, [
-          h('div', { className: 'cb-kpi-label', text: uiText(lang, '请求次数 / 会话', 'Requests / sessions') }),
-          h('div', { className: 'cb-kpi-value', text: String(kpiSrc.requests || 0) }),
-          h('div', { className: 'cb-kpi-sub', text: uiText(lang, (kpiSrc.sessions || 0) + ' 个本地会话', (kpiSrc.sessions || 0) + ' local threads') })
-        ]),
-        h('div', { className: 'cb-card' }, [
-          h('div', { className: 'cb-kpi-label', text: uiText(lang, '累计 Token', 'Total tokens') }),
-          h('div', { className: 'cb-kpi-value', text: fmtTokens(kpiSrc.totalTokens || 0, unit) }),
-          h('div', { className: 'cb-kpi-sub', text: uiText(lang, '平均速度 ' + (kpiSrc.avgTps != null ? kpiSrc.avgTps + ' tok/s' : '-'), 'Avg ' + (kpiSrc.avgTps != null ? kpiSrc.avgTps + ' tok/s' : '-')) })
-        ]),
-        h('div', { className: 'cb-card' }, [
-          h('div', { className: 'cb-kpi-label', text: uiText(lang, '缓存命中率', 'Cache hit rate') }),
-          h('div', { className: 'cb-kpi-value', text: kpiSrc.cacheHitPercent != null ? kpiSrc.cacheHitPercent + '%' : '-' }),
-          h('div', { className: 'cb-kpi-sub', text: uiText(lang, '缓存读取 ' + fmtTokens(kpiSrc.cachedInputTokens || 0, unit), 'Cached ' + fmtTokens(kpiSrc.cachedInputTokens || 0, unit)) })
-        ]),
-        h('div', { className: 'cb-card' }, [
-          h('div', { className: 'cb-kpi-label', text: uiText(lang, 'API 参考费用', 'Est. API cost') }),
-          h('div', { className: 'cb-kpi-value', text: fmtMoney(kpiSrc.costUsd || 0, currency) }),
-          h('div', { className: 'cb-kpi-sub', text: costSub })
-        ])
-      ]));
-
-      if (dash.rateLimits) {
-        var rl = dash.rateLimits;
-        var rlCard = h('div', { className: 'cb-card' }, [
-          h('div', { className: 'cb-pop-head', style: { padding: '0 0 8px' } }, [
-            h('span', { className: 'cb-setting-title', text: uiText(lang, '当前账号限额状态', 'Current Codex Rate Limits') }),
-            rl.planType && h('span', { className: 'cb-badge cb-badge-primary', text: String(rl.planType).toUpperCase() })
+          h('div', { className: 'cb-control-group' }, [
+            h('select', {
+              className: 'cb-select',
+              onChange: function (e) { applyPatch({ currency: e.target.value }); }
+            }, ['USD', 'CNY', 'EUR', 'JPY', 'HKD', 'TWD', 'GBP'].map(function (c) {
+              return h('option', { value: c, selected: currency === c, text: c });
+            }))
           ])
-        ]);
-        var grid = h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px' } });
-        [['5 小时限额', '5-hour limit', rl.primary, false], ['每周限额', 'Weekly limit', rl.secondary, true]].forEach(function (pair) {
-          var b = pair[2];
-          if (!b) return;
-          var reset = CB.fmtResetCountdown(b.resetsAtMs, lang);
-          var built = CB.buildQuotaBarWithPace
-            ? CB.buildQuotaBarWithPace(b, lang, pair[3])
-            : {
-                track: h('div', { className: 'cb-quota-bar-track' }, [
-                  h('div', { className: 'cb-quota-bar-fill', style: { width: b.remainingPercent + '%', background: CB.quotaSemanticColor(b.remainingPercent, false) } })
-                ]),
-                paceStrip: null
-              };
-          grid.appendChild(h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } }, [
-            h('div', { className: 'cb-stat-row', style: { padding: 0 } }, [
-              h('span', { className: 'cb-stat-k', text: uiText(lang, pair[0], pair[1]) }),
-              h('span', { className: 'cb-stat-v', text: uiText(lang, '剩余 ' + Math.round(b.remainingPercent) + '%', Math.round(b.remainingPercent) + '% left') + (reset ? ' · ' + reset : '') })
-            ]),
-            built.track,
-            built.paceStrip
-          ]));
-        });
-        rlCard.appendChild(grid);
-        body.appendChild(rlCard);
-      }
-
-      // 53-week Heatmap
-      var hm = Array.isArray(dash.heatmap) ? dash.heatmap : [];
-      if (hm.length > 0) {
-        var hmGrid = h('div', { className: 'cb-heatmap-wrap' });
-        for (var col = 0; col < 53; col++) {
-          var colEl = h('div', { className: 'cb-heatmap-col' });
-          for (var r = 0; r < 7; r++) {
-            var idx = col * 7 + r;
-            var cell = hm[idx];
-            if (!cell) continue;
-            colEl.appendChild(h('div', {
-              className: 'cb-heatmap-cell',
-              'data-level': String(cell.level || 0),
-              title: cell.date + ' · ' + fmtTokens(cell.tokens, unit) + ' tokens · ' + cell.requests + ' reqs · ' + fmtMoney(cell.costUsd, currency)
-            }));
-          }
-          hmGrid.appendChild(colEl);
-        }
-        body.appendChild(h('div', { className: 'cb-card' }, [
-          h('div', { className: 'cb-pop-head', style: { padding: '0 0 8px' } }, [
-            h('span', { className: 'cb-setting-title', text: uiText(lang, '近 53 周用量热力图', '53-Week Activity Heatmap') }),
-            h('span', { className: 'cb-kpi-sub', text: uiText(lang, '数据来源 ~/.codex', 'Source ~/.codex') })
-          ]),
-          hmGrid
-        ]));
-      }
-
-      // Compact 2-card split distribution + clickable Model Breakdown table
-      if (models.length > 0) {
-        var DIST_COLORS = ['#3b82f6', '#10b981', '#8b5cf6', '#f59e0b', '#ec4899', '#06b6d4'];
-
-        function renderDonutCard(title, rawItems, totalVal, formatVal) {
-          var valid = rawItems.filter(function (x) { return x.value > 0; });
-          var sliced = valid.length <= 6
-            ? valid
-            : valid.slice(0, 5).concat([{
-                model: '',
-                label: uiText(lang, '其他', 'Other'),
-                value: valid.slice(5).reduce(function (a, b) { return a + b.value; }, 0),
-                pct: valid.slice(5).reduce(function (a, b) { return a + b.pct; }, 0)
-              }]);
-
-          var svgNs = 'http://www.w3.org/2000/svg';
-          var svg = document.createElementNS(svgNs, 'svg');
-          svg.setAttribute('class', 'cb-donut-svg');
-          svg.setAttribute('viewBox', '0 0 100 100');
-
-          var radius = 36;
-          var circ = 2 * Math.PI * radius;
-          var track = document.createElementNS(svgNs, 'circle');
-          track.setAttribute('cx', '50');
-          track.setAttribute('cy', '50');
-          track.setAttribute('r', String(radius));
-          track.setAttribute('fill', 'none');
-          track.setAttribute('stroke', 'var(--cb-secondary)');
-          track.setAttribute('stroke-width', '13');
-          svg.appendChild(track);
-
-          var accPct = 0;
-          var legend = h('div', { className: 'cb-dist-legend' });
-          sliced.forEach(function (it, i) {
-            var color = DIST_COLORS[i % DIST_COLORS.length];
-            var frac = totalVal > 0 ? Math.max(0, Math.min(1, it.value / totalVal)) : 0;
-            var isSelected = Boolean(state.selectedModel && it.model === state.selectedModel);
-            var isDimmed = Boolean(state.selectedModel && it.model !== state.selectedModel);
-
-            if (frac > 0.002) {
-              var seg = document.createElementNS(svgNs, 'circle');
-              seg.setAttribute('cx', '50');
-              seg.setAttribute('cy', '50');
-              seg.setAttribute('r', String(radius));
-              seg.setAttribute('fill', 'none');
-              seg.setAttribute('stroke', color);
-              seg.setAttribute('stroke-width', isSelected ? '15' : '13');
-              seg.setAttribute('stroke-dasharray', (frac * circ).toFixed(2) + ' ' + circ.toFixed(2));
-              seg.setAttribute('stroke-dashoffset', (-accPct * circ).toFixed(2));
-              seg.setAttribute('transform', 'rotate(-90 50 50)');
-              seg.style.opacity = isDimmed ? '0.32' : '1';
-              if (it.model) {
-                seg.style.cursor = 'pointer';
-                seg.addEventListener('click', function () { toggleModelFilter(it.model); });
-              }
-              svg.appendChild(seg);
-              accPct += frac;
-            }
-
-            var row = h('div', {
-              className: 'cb-dist-row',
-              'data-active': isSelected ? 'true' : 'false',
-              'data-dimmed': isDimmed ? 'true' : 'false',
-              title: it.model ? uiText(lang, '点击按此模型筛选', 'Click to filter by model') : null,
-              onClick: it.model ? function () { toggleModelFilter(it.model); } : null
-            }, [
-              h('span', { className: 'cb-dist-dot', style: { background: color } }),
-              h('span', { className: 'cb-dist-name', text: it.label }),
-              h('span', { className: 'cb-dist-val', text: Number(it.pct || 0).toFixed(1) + '% · ' + formatVal(it.value) })
-            ]);
-            legend.appendChild(row);
-          });
-
-          if (sliced.length === 0) {
-            legend.appendChild(h('div', { className: 'cb-kpi-sub', text: uiText(lang, '暂无统计数据', 'No data') }));
-          }
-
-          return h('div', { className: 'cb-card cb-dist-card' }, [
-            h('div', { className: 'cb-pop-head', style: { padding: '0 0 8px' } }, [
-              h('span', { className: 'cb-setting-title', text: title }),
-              h('span', { className: 'cb-kpi-sub', text: formatVal(totalVal) })
-            ]),
-            h('div', { className: 'cb-dist-body' }, [svg, legend])
-          ]);
-        }
-
-        var tokenItems = models.map(function (m) {
-          return { model: m.model, label: m.shortModel || m.model, value: m.totalTokens || 0, pct: m.sharePercent || 0 };
-        });
-        var costItems = models.slice().sort(function (a, b) { return (b.costUsd || 0) - (a.costUsd || 0); }).map(function (m) {
-          return { model: m.model, label: m.shortModel || m.model, value: m.costUsd || 0, pct: m.costSharePercent || 0 };
-        });
-
-        body.appendChild(h('div', { className: 'cb-dist-grid', 'data-testid': 'cb-dist-grid' }, [
-          renderDonutCard(uiText(lang, 'Token 分布', 'Token Distribution'), tokenItems, tot.totalTokens || 0, function (v) { return fmtTokens(v, unit); }),
-          renderDonutCard(uiText(lang, '费用分布', 'Cost Distribution'), costItems, tot.costUsd || 0, function (v) { return fmtMoney(v, currency); })
-        ]));
-
-        var tbody = h('tbody', {}, models.map(function (m) {
-          var tokTip = uiText(
+        ]),
+        rows.length > 0
+          ? h('table', { className: 'cb-table' }, [
+              h('thead', {}, h('tr', {}, [
+                h('th', { text: uiText(lang, '模型', 'Model') }),
+                h('th', { text: uiText(lang, '输入 (/1M)', 'Input (/1M)') }),
+                h('th', { text: uiText(lang, '缓存读取 (/1M)', 'Cached Input (/1M)') }),
+                h('th', { text: uiText(lang, '输出 (/1M)', 'Output (/1M)') })
+              ])),
+              h('tbody', {}, rows.map(function (r) {
+                return h('tr', {}, [
+                  h('td', { style: { fontWeight: 600 }, text: r.label }),
+                  h('td', { text: fmtMoney(r.input, currency) }),
+                  h('td', {}, [
+                    h('span', { text: fmtMoney(r.cachedInput, currency) + ' ' }),
+                    r.cacheDiscountPercent > 0 && h('span', { className: 'cb-discount-pill', text: '-' + r.cacheDiscountPercent + '%' })
+                  ]),
+                  h('td', { text: fmtMoney(r.output, currency) })
+                ]);
+              }))
+            ])
+          : h('div', { className: 'cb-setting-desc', text: uiText(lang, '正在加载价格数据…', 'Loading pricing data…') }),
+        h('div', {
+          className: 'cb-setting-desc',
+          style: { marginTop: '10px' },
+          text: uiText(
             lang,
-            '未缓存输入 ' + fmtTokens(m.inputTokens || 0, unit) + ' / 缓存读取 ' + fmtTokens(m.cachedInputTokens || 0, unit) + ' / 输出 ' + fmtTokens(m.outputTokens || 0, unit) + ' / 思考 ' + fmtTokens(m.thinkingTokens || 0, unit),
-            'Fresh in ' + fmtTokens(m.inputTokens || 0, unit) + ' / Cached ' + fmtTokens(m.cachedInputTokens || 0, unit) + ' / Out ' + fmtTokens(m.outputTokens || 0, unit) + ' / Reasoning ' + fmtTokens(m.thinkingTokens || 0, unit)
-          );
-          var costTip = m.cacheSavedUsd > 0
-            ? uiText(lang, '缓存预估节省 ' + fmtMoney(m.cacheSavedUsd, currency), 'Est. cache saved ' + fmtMoney(m.cacheSavedUsd, currency))
-            : null;
-          return h('tr', {
-            className: 'cb-table-row-clickable',
-            'data-active': state.selectedModel === m.model ? 'true' : 'false',
-            title: uiText(lang, '点击筛选该模型', 'Click to filter by model'),
-            onClick: function () { toggleModelFilter(m.model); }
-          }, [
-            h('td', { style: { fontWeight: 600 }, text: m.shortModel || m.model }),
-            h('td', { text: String(m.requests) }),
-            h('td', { title: tokTip, text: fmtTokens(m.totalTokens, unit) + ' (' + m.sharePercent + '%)' }),
-            h('td', { text: m.cacheHitPercent != null ? m.cacheHitPercent + '%' : '-' }),
-            h('td', { text: m.avgTps != null ? m.avgTps + ' tok/s' : '-' }),
-            h('td', { title: costTip, text: fmtMoney(m.costUsd, currency) })
-          ]);
-        }));
-        body.appendChild(h('div', { className: 'cb-card' }, [
-          h('div', { className: 'cb-pop-head', style: { padding: '0 0 8px' } }, [
-            h('span', { className: 'cb-setting-title', text: uiText(lang, '模型用量明细', 'Model Breakdown') }),
-            h('span', { className: 'cb-kpi-sub', text: uiText(lang, '点击行联动筛选 · 悬停 Token 查看构成', 'Click row to filter · hover Token for split') })
-          ]),
-          h('table', { className: 'cb-table' }, [
-            h('thead', {}, h('tr', {}, [
-              h('th', { text: uiText(lang, '模型', 'Model') }),
-              h('th', { text: uiText(lang, '请求', 'Reqs') }),
-              h('th', { text: 'Token' }),
-              h('th', { text: uiText(lang, '缓存命中', 'Cache') }),
-              h('th', { text: uiText(lang, '速度', 'Speed') }),
-              h('th', { text: uiText(lang, '参考费用', 'Est. Cost') })
-            ])),
-            tbody
-          ])
-        ]));
-      }
+            '说明：OpenAI Responses / Codex 口径中 cached_input_tokens 是 input_tokens 的子集（仅命中缓存部分享受缓存折扣），reasoning_output_tokens 包含在 output_tokens 内。',
+            'Note: In OpenAI / Codex accounting, cached_input_tokens is a subset of input_tokens and reasoning_output_tokens is included in output_tokens.'
+          )
+        })
+      ]);
+      body.appendChild(card);
     }
 
     function renderSettings(body) {
@@ -674,10 +475,10 @@
       var lang = s.language || 'en';
 
       var subTabs = [
-        { id: 'general', label: uiText(lang, '常规与外观', 'General & Appearance') },
-        { id: 'effects', label: uiText(lang, '动效与侧栏', 'Effects & Sidebar') },
-        { id: 'stats', label: uiText(lang, '统计与额度', 'Stats & Quota') },
-        { id: 'css', label: uiText(lang, '自定义样式', 'Custom CSS') }
+        { id: 'general', label: uiText(lang, '常规与外观', 'General') },
+        { id: 'beams', label: uiText(lang, '动效与侧栏', 'Motion & Sidebar') },
+        { id: 'features', label: uiText(lang, '统计与对话', 'Stats & Chat') },
+        { id: 'system', label: uiText(lang, '系统与维护', 'System') }
       ];
 
       var palettes = [
@@ -689,48 +490,38 @@
         { value: 'quota', label: uiText(lang, '额度色', 'Quota'), dot: '#10b981' }
       ];
 
-      var items = [];
-      function addItem(category, keywords, node) {
-        items.push({ category: category, keywords: keywords.toLowerCase(), node: node });
+      var sbPalettes = [
+        { value: 'sync', label: uiText(lang, '跟随输入框', 'Follow composer'), dot: palettes.find(function (p) { return p.value === (s.composerWorkingBeamPalette || 'gemini'); })?.dot || 'var(--cb-primary)' }
+      ].concat(palettes);
+
+      function mkGroupRow(title, desc, controlEl, testId) {
+        return h('div', { className: 'cb-group-row', 'data-testid': testId || null }, [
+          h('div', { style: { minWidth: 0, flex: '1 1 240px' } }, [
+            h('div', { className: 'cb-setting-title', text: title }),
+            desc && h('div', { className: 'cb-setting-desc', text: desc })
+          ]),
+          h('div', { className: 'cb-control-group' }, Array.isArray(controlEl) ? controlEl : [controlEl])
+        ]);
       }
 
-      // --- 1. General & Appearance ---
-      addItem('general', 'enable master switch 启用 总开关 codex beauty', h('div', { className: 'cb-setting-row' }, [
-        h('div', {}, [
-          h('div', { className: 'cb-setting-title', text: uiText(lang, '启用 Codex Beauty', 'Enable Codex Beauty') }),
-          h('div', { className: 'cb-setting-desc', text: uiText(lang, '总开关：关闭后隐藏所有注入的视觉元素', 'Master switch for all injected visual overlays') })
-        ]),
-        h('div', { className: 'cb-control-group' }, [
-          mkSwitch(s.enabled, function (v) { applyPatch({ enabled: v }); })
-        ])
-      ]));
+      function mkSubToggleRow(title, desc, checked, onToggle, testId, withTopBorder) {
+        return h('div', {
+          className: withTopBorder ? 'cb-sub-row cb-sub-row-sep' : 'cb-sub-row',
+          'data-testid': testId || null
+        }, [
+          h('div', { style: { minWidth: 0, flex: '1 1 220px' } }, [
+            h('div', { className: 'cb-sub-title', text: title }),
+            desc && h('div', { className: 'cb-setting-desc', text: desc })
+          ]),
+          mkSwitch(checked, onToggle)
+        ]);
+      }
 
-      addItem('general', 'language 界面语言 中文 english', h('div', { className: 'cb-setting-row' }, [
-        h('div', {}, [
-          h('div', { className: 'cb-setting-title', text: uiText(lang, '界面语言', 'Interface language') }),
-          h('div', { className: 'cb-setting-desc', text: uiText(lang, '切换概览面板与指示器文本语言', 'Language used for dashboard and telemetry labels') })
-        ]),
-        h('div', { className: 'cb-control-group' }, [
-          h('select', {
-            className: 'cb-select',
-            onChange: function (e) { applyPatch({ language: e.target.value }); }
-          }, [
-            h('option', { value: 'en', selected: s.language !== 'zh-CN', text: 'English' }),
-            h('option', { value: 'zh-CN', selected: s.language === 'zh-CN', text: '简体中文' })
-          ])
-        ])
-      ]));
+      function mkSubDrawer(children) {
+        return h('div', { className: 'cb-sub-drawer' }, children);
+      }
 
-      addItem('general', 'compact spacing 紧凑排版 间距 density', h('div', { className: 'cb-setting-row' }, [
-        h('div', {}, [
-          h('div', { className: 'cb-setting-title', text: uiText(lang, '紧凑排版', 'Compact spacing') }),
-          h('div', { className: 'cb-setting-desc', text: uiText(lang, '适度收紧对话正文行高与段落垂直间距，同屏显示更多内容', 'Slightly tighten line height and vertical spacing in threads') })
-        ]),
-        h('div', { className: 'cb-control-group' }, [
-          mkSwitch(s.compactLayout, function (v) { applyPatch({ compactLayout: v }); })
-        ])
-      ]));
-
+      // Theme & bubble color helpers
       var themeChoices = (CB.THEME_PRESETS || [
         { id: 'default', zh: '默认', en: 'Default', dot: 'linear-gradient(135deg,#64748b,#cbd5e1)' },
         { id: 'warm-paper', zh: '暖纸', en: 'Warm Paper', dot: 'linear-gradient(135deg,#FAF7F2,#D97757)' },
@@ -739,98 +530,24 @@
       ]).map(function (t) {
         return { value: t.id, label: uiText(lang, t.zh, t.en), dot: t.dot };
       });
-      addItem('general', 'theme preset warm paper morandi pixel mascots 视觉 主题 暖纸 莫兰迪 像素 玩偶', h('div', { className: 'cb-setting-row', 'data-testid': 'cb-theme-preset-row' }, [
-        h('div', {}, [
-          h('div', { className: 'cb-setting-title', text: uiText(lang, '内置视觉主题预设', 'Visual theme preset') }),
-          h('div', { className: 'cb-setting-desc', text: uiText(lang, '一键切换暖纸、莫兰迪配色或输入框顶部像素三玩偶动效（自动适配深浅色）', 'Switch Warm Paper, Morandi palettes, or animated Pixel Mascots above the composer') })
-        ]),
-        h('div', { className: 'cb-control-group' }, [
-          mkSwatches(themeChoices, s.themePreset || 'default', function (v) {
-            if (ctx.onLivePreview) ctx.onLivePreview({ themePreset: v });
-            applyPatch({ themePreset: v });
-          })
-        ])
-      ]));
 
-      addItem('general', 'multi window new window popout 多开 新窗口 中键 并排', h('div', { className: 'cb-setting-row' }, [
-        h('div', {}, [
-          h('div', { className: 'cb-setting-title', text: uiText(lang, '多开窗口快捷按钮', 'Multi-window quick actions') }),
-          h('div', { className: 'cb-setting-desc', text: uiText(lang, '在左侧导航栏增加「新建聊天窗口」按钮，并在侧栏会话行提供悬停新窗口打开按钮及中键直开', 'Add a New Window rail button plus hover pop-out & middle-click actions on sidebar threads') })
-        ]),
-        h('div', { className: 'cb-control-group' }, [
-          mkSwitch(s.multiWindowActions !== false, function (v) { applyPatch({ multiWindowActions: v }); })
-        ])
-      ]));
+      var BUBBLE_COLORS = {
+        accent: 'var(--cb-primary)',
+        blue: '#3b82f6',
+        emerald: '#10b981',
+        violet: '#8b5cf6',
+        amber: '#f59e0b',
+        rose: '#f43f5e'
+      };
 
-      addItem('general', 'font weight family 字体 字重 微软雅黑 jetbrains cascadia fira consolas', h('div', { className: 'cb-setting-row' }, [
-        h('div', {}, [
-          h('div', { className: 'cb-setting-title', text: uiText(lang, '本地字体与字重', 'Local Fonts & Weight') }),
-          h('div', { className: 'cb-setting-desc', text: uiText(lang, '分别配置界面正文、代码块字体及正文字重', 'Customize UI font, monospace font, and base font weight') })
-        ]),
-        h('div', { className: 'cb-control-group' }, [
-          h('select', {
-            className: 'cb-select',
-            onChange: function (e) { applyPatch({ uiFontFamily: e.target.value }); }
-          }, [
-            h('option', { value: '', selected: !s.uiFontFamily, text: uiText(lang, '界面: 默认', 'UI: Default') }),
-            h('option', { value: '"Microsoft YaHei UI"', selected: s.uiFontFamily === '"Microsoft YaHei UI"', text: uiText(lang, '微软雅黑', 'Microsoft YaHei UI') }),
-            h('option', { value: '"PingFang SC"', selected: s.uiFontFamily === '"PingFang SC"', text: uiText(lang, '苹方 SC', 'PingFang SC') }),
-            h('option', { value: '"Inter"', selected: s.uiFontFamily === '"Inter"', text: 'Inter' }),
-            h('option', { value: '"Noto Sans SC"', selected: s.uiFontFamily === '"Noto Sans SC"', text: uiText(lang, '思源黑体', 'Noto Sans SC') })
-          ]),
-          h('select', {
-            className: 'cb-select',
-            onChange: function (e) { applyPatch({ codeFontFamily: e.target.value }); }
-          }, [
-            h('option', { value: '', selected: !s.codeFontFamily, text: uiText(lang, '代码: 默认', 'Code: Default') }),
-            h('option', { value: '"JetBrains Mono"', selected: s.codeFontFamily === '"JetBrains Mono"', text: 'JetBrains Mono' }),
-            h('option', { value: '"Cascadia Code"', selected: s.codeFontFamily === '"Cascadia Code"', text: 'Cascadia Code' }),
-            h('option', { value: '"Fira Code"', selected: s.codeFontFamily === '"Fira Code"', text: 'Fira Code' }),
-            h('option', { value: '"Consolas"', selected: s.codeFontFamily === '"Consolas"', text: 'Consolas' })
-          ]),
-          h('select', {
-            className: 'cb-select',
-            onChange: function (e) { applyPatch({ uiFontWeight: e.target.value }); }
-          }, [
-            h('option', { value: 'default', selected: s.uiFontWeight === 'default', text: uiText(lang, '字重: 默认', 'Weight: Default') }),
-            h('option', { value: '400', selected: s.uiFontWeight === '400', text: 'Regular (400)' }),
-            h('option', { value: '500', selected: s.uiFontWeight === '500', text: 'Medium (500)' })
-          ])
-        ])
-      ]));
+      function resolveBubbleTint(curS) {
+        var preset = curS.userBubbleTintPreset || 'accent';
+        return preset === 'custom'
+          ? (curS.userBubbleTintColor || '#3b82f6')
+          : (BUBBLE_COLORS[preset] || 'var(--cb-primary)');
+      }
 
-      addItem('general', 'user bubble tint 用户消息 气泡 着色 颜色', h('div', { className: 'cb-setting-row' }, [
-        h('div', {}, [
-          h('div', { className: 'cb-setting-title', text: uiText(lang, '用户消息气泡着色', 'User message bubble tint') }),
-          h('div', { style: { marginTop: '8px' } }, [
-            mkSwatches([
-              { value: 'accent', label: uiText(lang, '强调色', 'Accent'), dot: 'var(--cb-primary)' },
-              { value: 'blue', label: uiText(lang, '天蓝', 'Blue'), dot: '#3b82f6' },
-              { value: 'emerald', label: uiText(lang, '翡翠', 'Emerald'), dot: '#10b981' },
-              { value: 'violet', label: uiText(lang, '紫罗兰', 'Violet'), dot: '#8b5cf6' },
-              { value: 'amber', label: uiText(lang, '琥珀', 'Amber'), dot: '#f59e0b' },
-              { value: 'rose', label: uiText(lang, '玫瑰', 'Rose'), dot: '#f43f5e' }
-            ], s.userBubbleTintPreset, function (v) { applyPatch({ userBubbleTintPreset: v }); })
-          ])
-        ]),
-        h('div', { className: 'cb-control-group' }, [
-          mkSlider({
-            min: 10,
-            max: 100,
-            step: 2,
-            value: s.userBubbleTintStrength,
-            formatValue: function (v) { return v + '%'; },
-            onLive: function (v) {
-              state.settings.userBubbleTintStrength = v;
-              document.documentElement.style.setProperty('--cb-bubble-strength', v + '%');
-            },
-            onCommit: function (v) { applyPatch({ userBubbleTintStrength: v }); }
-          }),
-          mkSwitch(s.userBubbleTintEnabled, function (v) { applyPatch({ userBubbleTintEnabled: v }); })
-        ])
-      ]));
-
-      // Codex Desktop local wallpaper path manager & card switcher
+      // Wallpaper section builder
       var wpPaths = Array.isArray(s.wallpaperPaths) ? s.wallpaperPaths : [];
       ensureWallpaperThumbs(wpPaths);
       var wpActive = s.wallpaperActivePath || '';
@@ -859,511 +576,1170 @@
         });
       }
 
-      var wpControls = h('div', { className: 'cb-control-group' }, [
-        ctx.onPickWallpapers && h('button', {
-          type: 'button',
-          className: 'cb-btn cb-btn-primary',
-          'data-testid': 'cb-wp-add-btn',
-          disabled: state.wpPicking,
-          onClick: triggerPickWallpapers,
-          text: state.wpPicking ? uiText(lang, '选择中…', 'Picking…') : uiText(lang, '+ 添加壁纸', '+ Add wallpaper')
-        })
-      ]);
-
-      var wpTuningRow = wpPaths.length > 0
-        ? h('div', { className: 'cb-wp-controls' }, [
-            h('div', { className: 'cb-wp-ctrl-item' }, [
-              h('span', { className: 'cb-wp-ctrl-label', text: uiText(lang, '透明度', 'Opacity') }),
-              mkSlider({
-                min: 10,
-                max: 100,
-                step: 2,
-                value: s.wallpaperOpacity != null ? s.wallpaperOpacity : 32,
-                formatValue: function (v) { return v + '%'; },
-                onLive: function (v) {
-                  state.settings.wallpaperOpacity = v;
-                  document.documentElement.style.setProperty('--cb-wp-opacity', String(v / 100));
-                },
-                onCommit: function (v) { applyPatch({ wallpaperOpacity: v }); }
-              })
-            ]),
-            h('div', { className: 'cb-wp-ctrl-item' }, [
-              h('span', { className: 'cb-wp-ctrl-label', text: uiText(lang, '模糊', 'Blur') }),
-              mkSlider({
-                min: 0,
-                max: 24,
-                step: 1,
-                value: s.wallpaperBlur != null ? s.wallpaperBlur : 0,
-                formatValue: function (v) { return v + 'px'; },
-                onLive: function (v) {
-                  state.settings.wallpaperBlur = v;
-                  document.documentElement.style.setProperty('--cb-wp-blur', v + 'px');
-                },
-                onCommit: function (v) { applyPatch({ wallpaperBlur: v }); }
-              })
-            ]),
-            h('select', {
-              className: 'cb-select',
-              onChange: function (e) { applyPatch({ wallpaperFit: e.target.value }); }
-            }, [
-              h('option', { value: 'cover', selected: s.wallpaperFit !== 'contain', text: uiText(lang, '铺满 (Cover)', 'Fit: Cover') }),
-              h('option', { value: 'contain', selected: s.wallpaperFit === 'contain', text: uiText(lang, '适应 (Contain)', 'Fit: Contain') })
-            ])
-          ])
-        : null;
-
-      var wpGrid = null;
-      if (wpPaths.length === 0) {
-        wpGrid = h('button', {
-          type: 'button',
-          className: 'cb-wp-empty',
-          'data-testid': 'cb-wp-empty',
-          onClick: triggerPickWallpapers
-        }, [
-          h('span', { style: { fontWeight: 600, color: 'var(--cb-fg)' }, text: uiText(lang, '尚未添加壁纸', 'No wallpapers added yet') }),
-          h('span', { style: { fontSize: '11.5px', color: 'var(--cb-muted)' }, text: uiText(lang, '点击此处或上方「+ 添加壁纸」可一次选择多张本地图片', 'Click here or "+ Add wallpaper" above to pick one or more local images') })
+      function renderWallpaperCard() {
+        var wpControls = h('div', { className: 'cb-control-group' }, [
+          ctx.onPickWallpapers && h('button', {
+            type: 'button',
+            className: 'cb-btn cb-btn-primary',
+            'data-testid': 'cb-wp-add-btn',
+            disabled: state.wpPicking,
+            onClick: triggerPickWallpapers,
+            text: state.wpPicking ? uiText(lang, '选择中…', 'Picking…') : uiText(lang, '+ 添加壁纸', '+ Add wallpaper')
+          })
         ]);
-      } else {
-        var cards = [
-          h('div', {
-            className: 'cb-wp-item',
-            'data-testid': 'cb-wp-card-none',
-            'data-active': !wpEnabled ? 'true' : 'false',
-            role: 'button',
-            tabIndex: 0,
-            onClick: function () {
-              applyPatch({ wallpaperEnabled: false, wallpaperActivePath: '' });
-            },
-            onKeydown: function (ev) {
-              if (ev.key === 'Enter' || ev.key === ' ') {
-                ev.preventDefault();
-                applyPatch({ wallpaperEnabled: false, wallpaperActivePath: '' });
-              }
-            }
-          }, [
-            h('div', { className: 'cb-wp-thumb cb-wp-none-thumb' }, [
-              h('span', { text: uiText(lang, '无', 'Off') })
-            ]),
-            h('div', { className: 'cb-wp-name', text: uiText(lang, '默认背景', 'Default') })
-          ])
-        ];
 
-        wpPaths.forEach(function (p) {
-          var isAct = wpEnabled && wpActive === p;
-          var th = state.wpThumbs[p];
-          var thumbContent;
-          if (th && th.dataUrl) {
-            thumbContent = h('img', { src: th.dataUrl, alt: pathBaseName(p), className: 'cb-wp-img-el' });
-          } else if (th && !th.loading && !th.exists) {
-            thumbContent = h('span', { className: 'cb-wp-missing', text: uiText(lang, '文件缺失', 'Missing') });
-          } else {
-            thumbContent = h('span', { className: 'cb-wp-loading', text: uiText(lang, '加载中…', 'Loading…') });
-          }
-          cards.push(h('div', {
-            className: 'cb-wp-item',
-            'data-testid': 'cb-wp-card',
-            'data-active': isAct ? 'true' : 'false',
-            title: p,
-            role: 'button',
-            tabIndex: 0,
-            onClick: function () {
-              applyPatch({ wallpaperEnabled: true, wallpaperActivePath: p });
-            },
-            onKeydown: function (ev) {
-              if (ev.key === 'Enter' || ev.key === ' ') {
-                ev.preventDefault();
-                applyPatch({ wallpaperEnabled: true, wallpaperActivePath: p });
-              }
-            }
-          }, [
-            h('div', { className: 'cb-wp-thumb' }, [
-              thumbContent,
-              isAct && h('span', { className: 'cb-wp-active-badge', text: uiText(lang, '当前', 'Active') }),
-              h('button', {
-                type: 'button',
-                className: 'cb-wp-remove',
-                'data-testid': 'cb-wp-remove',
-                title: uiText(lang, '移除路径', 'Remove path'),
-                onClick: function (ev) {
-                  ev.stopPropagation();
-                  var nextPaths = wpPaths.filter(function (x) { return x !== p; });
-                  var patch = { wallpaperPaths: nextPaths };
-                  if (wpActive === p) {
-                    patch.wallpaperActivePath = '';
-                    patch.wallpaperEnabled = false;
-                  } else if (nextPaths.length === 0) {
-                    patch.wallpaperEnabled = false;
-                  }
-                  applyPatch(patch);
-                },
-                text: '×'
-              })
-            ]),
-            h('div', { className: 'cb-wp-name', text: pathBaseName(p) })
-          ]));
-        });
+        var wpTuningRow = wpPaths.length > 0
+          ? h('div', { className: 'cb-wp-controls' }, [
+              h('div', { className: 'cb-wp-ctrl-item' }, [
+                h('span', { className: 'cb-wp-ctrl-label', text: uiText(lang, '透明度', 'Opacity') }),
+                mkSlider({
+                  min: 10,
+                  max: 100,
+                  step: 2,
+                  value: s.wallpaperOpacity != null ? s.wallpaperOpacity : 32,
+                  formatValue: function (v) { return v + '%'; },
+                  onLive: function (v) {
+                    state.settings.wallpaperOpacity = v;
+                    document.documentElement.style.setProperty('--cb-wp-opacity', String(v / 100));
+                  },
+                  onCommit: function (v) { applyPatch({ wallpaperOpacity: v }); }
+                })
+              ]),
+              h('div', { className: 'cb-wp-ctrl-item' }, [
+                h('span', { className: 'cb-wp-ctrl-label', text: uiText(lang, '模糊', 'Blur') }),
+                mkSlider({
+                  min: 0,
+                  max: 24,
+                  step: 1,
+                  value: s.wallpaperBlur != null ? s.wallpaperBlur : 0,
+                  formatValue: function (v) { return v + 'px'; },
+                  onLive: function (v) {
+                    state.settings.wallpaperBlur = v;
+                    document.documentElement.style.setProperty('--cb-wp-blur', v + 'px');
+                  },
+                  onCommit: function (v) { applyPatch({ wallpaperBlur: v }); }
+                })
+              ]),
+              h('select', {
+                className: 'cb-select',
+                onChange: function (e) { applyPatch({ wallpaperFit: e.target.value }); }
+              }, [
+                h('option', { value: 'cover', selected: s.wallpaperFit !== 'contain', text: uiText(lang, '铺满 (Cover)', 'Fit: Cover') }),
+                h('option', { value: 'contain', selected: s.wallpaperFit === 'contain', text: uiText(lang, '适应 (Contain)', 'Fit: Contain') })
+              ])
+            ])
+          : null;
 
-        wpGrid = h('div', { className: 'cb-wp-grid', 'data-testid': 'cb-wp-grid' }, cards);
+        var wpGrid = null;
+        if (wpPaths.length === 0) {
+          wpGrid = h('button', {
+            type: 'button',
+            className: 'cb-wp-empty',
+            'data-testid': 'cb-wp-empty',
+            onClick: triggerPickWallpapers
+          }, [
+            h('span', { style: { fontWeight: 600, color: 'var(--cb-fg)' }, text: uiText(lang, '尚未添加壁纸', 'No wallpapers added yet') }),
+            h('span', { style: { fontSize: '11.5px', color: 'var(--cb-muted)' }, text: uiText(lang, '点击此处或上方「+ 添加壁纸」可一次选择多张本地图片', 'Click here or "+ Add wallpaper" above to pick one or more local images') })
+          ]);
+        } else {
+          var cards = [
+            h('div', {
+              className: 'cb-wp-item',
+              'data-testid': 'cb-wp-card-none',
+              'data-active': !wpEnabled ? 'true' : 'false',
+              role: 'button',
+              tabIndex: 0,
+              onClick: function () { applyPatch({ wallpaperEnabled: false, wallpaperActivePath: '' }); },
+              onKeydown: function (ev) {
+                if (ev.key === 'Enter' || ev.key === ' ') {
+                  ev.preventDefault();
+                  applyPatch({ wallpaperEnabled: false, wallpaperActivePath: '' });
+                }
+              }
+            }, [
+              h('div', { className: 'cb-wp-thumb cb-wp-none-thumb' }, [
+                h('span', { text: uiText(lang, '无', 'Off') })
+              ]),
+              h('div', { className: 'cb-wp-name', text: uiText(lang, '默认背景', 'Default') })
+            ])
+          ];
+
+          wpPaths.forEach(function (p) {
+            var isAct = wpEnabled && wpActive === p;
+            var th = state.wpThumbs[p];
+            var thumbContent;
+            if (th && th.dataUrl) {
+              thumbContent = h('img', { src: th.dataUrl, alt: pathBaseName(p), className: 'cb-wp-img-el' });
+            } else if (th && !th.loading && !th.exists) {
+              thumbContent = h('span', { className: 'cb-wp-missing', text: uiText(lang, '文件缺失', 'Missing') });
+            } else {
+              thumbContent = h('span', { className: 'cb-wp-loading', text: uiText(lang, '加载中…', 'Loading…') });
+            }
+            cards.push(h('div', {
+              className: 'cb-wp-item',
+              'data-testid': 'cb-wp-card',
+              'data-active': isAct ? 'true' : 'false',
+              title: p,
+              role: 'button',
+              tabIndex: 0,
+              onClick: function () { applyPatch({ wallpaperEnabled: true, wallpaperActivePath: p }); },
+              onKeydown: function (ev) {
+                if (ev.key === 'Enter' || ev.key === ' ') {
+                  ev.preventDefault();
+                  applyPatch({ wallpaperEnabled: true, wallpaperActivePath: p });
+                }
+              }
+            }, [
+              h('div', { className: 'cb-wp-thumb' }, [
+                thumbContent,
+                isAct && h('span', { className: 'cb-wp-active-badge', text: uiText(lang, '当前', 'Active') }),
+                h('button', {
+                  type: 'button',
+                  className: 'cb-wp-remove',
+                  'data-testid': 'cb-wp-remove',
+                  title: uiText(lang, '移除路径', 'Remove path'),
+                  onClick: function (ev) {
+                    ev.stopPropagation();
+                    var nextPaths = wpPaths.filter(function (x) { return x !== p; });
+                    var patch = { wallpaperPaths: nextPaths };
+                    if (wpActive === p) {
+                      patch.wallpaperActivePath = '';
+                      patch.wallpaperEnabled = false;
+                    } else if (nextPaths.length === 0) {
+                      patch.wallpaperEnabled = false;
+                    }
+                    applyPatch(patch);
+                  },
+                  text: '×'
+                })
+              ]),
+              h('div', { className: 'cb-wp-name', text: pathBaseName(p) })
+            ]));
+          });
+
+          wpGrid = h('div', { className: 'cb-wp-grid', 'data-testid': 'cb-wp-grid' }, cards);
+        }
+
+        return h('div', { className: 'cb-group-card cb-wp-card-section', style: { padding: '14px 16px' } }, [
+          h('div', { className: 'cb-wp-head' }, [
+            h('div', {}, [
+              h('div', { className: 'cb-setting-title', text: uiText(lang, 'Codex 壁纸', 'Codex Wallpaper') }),
+              h('div', { className: 'cb-setting-desc', text: uiText(lang, '从电脑选择图片，以卡片方式切换多张壁纸', 'Select local images and switch wallpapers with cards') })
+            ]),
+            wpControls
+          ]),
+          state.wpError && h('div', { className: 'cb-wp-error', text: state.wpError }),
+          wpTuningRow,
+          wpGrid
+        ]);
       }
 
-      addItem('general', 'wallpaper background image card 壁纸 背景 图片 卡片', h('div', { className: 'cb-card cb-wp-card-section' }, [
-        h('div', { className: 'cb-wp-head' }, [
-          h('div', {}, [
-            h('div', { className: 'cb-setting-title', text: uiText(lang, 'Codex 壁纸', 'Codex Wallpaper') }),
-            h('div', { className: 'cb-setting-desc', text: uiText(lang, '从电脑选择图片，以卡片方式切换多张壁纸', 'Select local images and switch wallpapers with cards') })
-          ]),
-          wpControls
-        ]),
-        state.wpError && h('div', { className: 'cb-wp-error', text: state.wpError }),
-        wpTuningRow,
-        wpGrid
-      ]));
-
-      // --- 2. Effects & Sidebar ---
-      addItem('effects', 'working composer beam webgl 流光 输入框 预览', h('div', { className: 'cb-setting-row' }, [
-        h('div', {}, [
-          h('div', { className: 'cb-setting-title', text: uiText(lang, '工作时输入框流光 (WebGL SDF)', 'Working Composer Border Beam') }),
-          h('div', { className: 'cb-setting-desc', text: uiText(lang, 'Codex 生成时沿圆角边框旋转流光，空闲时自动淡出零占用', 'Animated SDF border glow when Codex is generating') })
-        ]),
-        h('div', { className: 'cb-control-group' }, [
-          h('button', {
-            type: 'button',
-            className: state.beamPreview ? 'cb-btn cb-btn-primary' : 'cb-btn',
-            onClick: function () {
-              state.beamPreview = !state.beamPreview;
-              if (ctx.onToggleBeamPreview) ctx.onToggleBeamPreview(state.beamPreview);
-              render();
+      var sections = [
+        {
+          id: 'general-main',
+          category: 'general',
+          title: uiText(lang, '常规与外观', 'General & Appearance'),
+          bareInTab: true,
+          items: [
+            {
+              id: 'enabled',
+              keywords: 'enable master switch 启用 总开关 codex beauty',
+              render: function () {
+                return [mkGroupRow(
+                  uiText(lang, '启用 Codex Beauty', 'Enable Codex Beauty'),
+                  uiText(lang, '总开关：关闭后隐藏所有注入的视觉元素', 'Master switch for all injected visual overlays'),
+                  mkSwitch(s.enabled, function (v) { applyPatch({ enabled: v }); })
+                )];
+              }
             },
-            text: state.beamPreview ? uiText(lang, '停止预览', 'Stop preview') : uiText(lang, '试用流光预览', 'Preview beam')
-          }),
-          mkSwitch(s.composerWorkingBeam, function (v) { applyPatch({ composerWorkingBeam: v }); })
-        ])
-      ]));
-
-      addItem('effects', 'beam palette speed 流光 配色 速度 gemini aurora neon', h('div', { className: 'cb-setting-row' }, [
-        h('div', {}, [
-          h('div', { className: 'cb-setting-title', text: uiText(lang, '流光配色与旋转速度', 'Beam palette & speed') }),
-          h('div', { className: 'cb-setting-desc', text: uiText(lang, '选择边框流光配色方案并调节循环速度', 'Choose border beam colors and rotation speed') })
-        ]),
-        h('div', { style: { display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '8px', flexShrink: 0 } }, [
-          mkSwatches(palettes, s.composerWorkingBeamPalette, function (v) { applyPatch({ composerWorkingBeamPalette: v }); }),
-          mkSlider({
-            min: 25,
-            max: 200,
-            step: 5,
-            value: s.composerWorkingBeamSpeed,
-            formatValue: function (v) { return (v / 100).toFixed(2) + 'x'; },
-            onLive: function (v) {
-              state.settings.composerWorkingBeamSpeed = v;
-              if (ctx.onLivePreview) ctx.onLivePreview({ composerWorkingBeamSpeed: v });
+            {
+              id: 'language',
+              keywords: 'language 界面语言 中文 english',
+              render: function () {
+                return [mkGroupRow(
+                  uiText(lang, '界面语言', 'Interface language'),
+                  uiText(lang, '切换概览面板与指示器文本语言', 'Language used for dashboard and telemetry labels'),
+                  h('select', {
+                    className: 'cb-select',
+                    onChange: function (e) { applyPatch({ language: e.target.value }); }
+                  }, [
+                    h('option', { value: 'en', selected: s.language !== 'zh-CN', text: 'English' }),
+                    h('option', { value: 'zh-CN', selected: s.language === 'zh-CN', text: '简体中文' })
+                  ])
+                )];
+              }
             },
-            onCommit: function (v) { applyPatch({ composerWorkingBeamSpeed: v }); }
-          })
-        ])
-      ]));
-
-      addItem('effects', 'composer quota halo 额度 光环 外框 5h weekly 周期 颜色', h('div', { className: 'cb-setting-row' }, [
-        h('div', {}, [
-          h('div', { className: 'cb-setting-title', text: uiText(lang, '输入框外框额度光环', 'Composer Quota Halo') }),
-          h('div', { className: 'cb-setting-desc', text: uiText(lang, '沿输入框外框弧度显示指定周期的剩余额度进度条', 'Progress halo around the composer proportional to remaining quota') })
-        ]),
-        h('div', { className: 'cb-control-group' }, [
-          h('select', {
-            className: 'cb-select',
-            onChange: function (e) { applyPatch({ composerQuotaHaloWindow: e.target.value }); }
-          }, [
-            h('option', { value: 'auto', selected: s.composerQuotaHaloWindow === 'auto', text: uiText(lang, '周期: 自动较低项', 'Window: Auto') }),
-            h('option', { value: '5h', selected: s.composerQuotaHaloWindow === '5h', text: uiText(lang, '周期: 5 小时', 'Window: 5h') }),
-            h('option', { value: 'weekly', selected: s.composerQuotaHaloWindow === 'weekly', text: uiText(lang, '周期: 每周', 'Window: Weekly') })
-          ]),
-          h('select', {
-            className: 'cb-select',
-            onChange: function (e) { applyPatch({ composerQuotaHaloTone: e.target.value }); }
-          }, [
-            h('option', { value: 'semantic', selected: s.composerQuotaHaloTone === 'semantic', text: uiText(lang, '语义彩色', 'Semantic') }),
-            h('option', { value: 'monochrome', selected: s.composerQuotaHaloTone === 'monochrome', text: uiText(lang, '静谧单色', 'Monochrome') })
-          ]),
-          mkSwitch(s.composerQuotaHalo, function (v) { applyPatch({ composerQuotaHalo: v }); })
-        ])
-      ]));
-
-      addItem('effects', 'sidebar running beam 侧栏 流光 扫光 脉冲 琥珀', h('div', { className: 'cb-setting-row' }, [
-        h('div', {}, [
-          h('div', { className: 'cb-setting-title', text: uiText(lang, '侧栏运行中会话流光', 'Sidebar Running Session Beam') }),
-          h('div', { className: 'cb-setting-desc', text: uiText(lang, '支持扫光与 3 光点脉冲，等待确认时自动切换琥珀色', 'Highlights active threads in sidebar with sweep or 3-spotlight pulse') })
-        ]),
-        h('div', { className: 'cb-control-group' }, [
-          h('button', {
-            type: 'button',
-            className: state.sidebarPreview ? 'cb-btn cb-btn-primary' : 'cb-btn',
-            onClick: function () {
-              state.sidebarPreview = !state.sidebarPreview;
-              if (ctx.onToggleSidebarPreview) ctx.onToggleSidebarPreview(state.sidebarPreview);
-              render();
+            {
+              id: 'themePreset',
+              keywords: 'theme preset warm paper morandi pixel mascots 视觉 主题 暖纸 莫兰迪 像素 玩偶',
+              render: function () {
+                return [mkGroupRow(
+                  uiText(lang, '内置视觉主题预设', 'Visual theme preset'),
+                  uiText(lang, '一键切换暖纸、莫兰迪配色或输入框顶部像素三玩偶动效（自动适配深浅色）', 'Switch Warm Paper, Morandi palettes, or animated Pixel Mascots above the composer'),
+                  mkSwatches(themeChoices, s.themePreset || 'default', function (v) {
+                    if (ctx.onLivePreview) ctx.onLivePreview({ themePreset: v });
+                    applyPatch({ themePreset: v });
+                  }),
+                  'cb-theme-preset-row'
+                )];
+              }
             },
-            text: state.sidebarPreview ? uiText(lang, '停止预览', 'Stop preview') : uiText(lang, '预览侧栏流光', 'Preview')
-          }),
-          h('select', {
-            className: 'cb-select',
-            onChange: function (e) { applyPatch({ sidebarRunningBeamStyle: e.target.value }); }
-          }, [
-            h('option', { value: 'sweep', selected: s.sidebarRunningBeamStyle === 'sweep', text: uiText(lang, '底部扫光', 'Sweep') }),
-            h('option', { value: 'inner-pulse', selected: s.sidebarRunningBeamStyle === 'inner-pulse', text: uiText(lang, '内发光脉冲', 'Inner pulse') }),
-            h('option', { value: 'outer-pulse', selected: s.sidebarRunningBeamStyle === 'outer-pulse', text: uiText(lang, '外光晕脉冲', 'Outer pulse') })
-          ]),
-          mkSwitch(s.sidebarRunningBeam, function (v) { applyPatch({ sidebarRunningBeam: v }); })
-        ])
-      ]));
-
-      addItem('effects', 'sidebar beam palette speed 侧栏 流光 配色 速度', h('div', { className: 'cb-setting-row' }, [
-        h('div', {}, [
-          h('div', { className: 'cb-setting-title', text: uiText(lang, '侧栏流光配色与速度', 'Sidebar beam palette & speed') }),
-          h('div', { className: 'cb-setting-desc', text: uiText(lang, '独立配置侧栏任务流光颜色与呼吸速度', 'Configure sidebar beam colors and speed independently') })
-        ]),
-        h('div', { style: { display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '8px', flexShrink: 0 } }, [
-          mkSwatches(palettes, s.sidebarRunningBeamPalette, function (v) { applyPatch({ sidebarRunningBeamPalette: v }); }),
-          mkSlider({
-            min: 25,
-            max: 200,
-            step: 5,
-            value: s.sidebarRunningBeamSpeed,
-            formatValue: function (v) { return (v / 100).toFixed(2) + 'x'; },
-            onLive: function (v) {
-              state.settings.sidebarRunningBeamSpeed = v;
-              if (ctx.onLivePreview) ctx.onLivePreview({ sidebarRunningBeamSpeed: v });
+            {
+              id: 'fonts',
+              keywords: 'font weight family 字体 字重 微软雅黑 jetbrains cascadia fira consolas',
+              render: function () {
+                return [mkGroupRow(
+                  uiText(lang, '本地字体与字重', 'Local Fonts & Weight'),
+                  uiText(lang, '分别配置界面正文、代码块字体及正文字重', 'Customize UI font, monospace font, and base font weight'),
+                  [
+                    h('select', {
+                      className: 'cb-select',
+                      onChange: function (e) { applyPatch({ uiFontFamily: e.target.value }); }
+                    }, [
+                      h('option', { value: '', selected: !s.uiFontFamily, text: uiText(lang, '界面: 默认', 'UI: Default') }),
+                      h('option', { value: '"Microsoft YaHei UI"', selected: s.uiFontFamily === '"Microsoft YaHei UI"', text: uiText(lang, '微软雅黑', 'Microsoft YaHei UI') }),
+                      h('option', { value: '"PingFang SC"', selected: s.uiFontFamily === '"PingFang SC"', text: uiText(lang, '苹方 SC', 'PingFang SC') }),
+                      h('option', { value: '"Inter"', selected: s.uiFontFamily === '"Inter"', text: 'Inter' }),
+                      h('option', { value: '"Noto Sans SC"', selected: s.uiFontFamily === '"Noto Sans SC"', text: uiText(lang, '思源黑体', 'Noto Sans SC') })
+                    ]),
+                    h('select', {
+                      className: 'cb-select',
+                      onChange: function (e) { applyPatch({ codeFontFamily: e.target.value }); }
+                    }, [
+                      h('option', { value: '', selected: !s.codeFontFamily, text: uiText(lang, '代码: 默认', 'Code: Default') }),
+                      h('option', { value: '"JetBrains Mono"', selected: s.codeFontFamily === '"JetBrains Mono"', text: 'JetBrains Mono' }),
+                      h('option', { value: '"Cascadia Code"', selected: s.codeFontFamily === '"Cascadia Code"', text: 'Cascadia Code' }),
+                      h('option', { value: '"Fira Code"', selected: s.codeFontFamily === '"Fira Code"', text: 'Fira Code' }),
+                      h('option', { value: '"Consolas"', selected: s.codeFontFamily === '"Consolas"', text: 'Consolas' })
+                    ]),
+                    h('select', {
+                      className: 'cb-select',
+                      onChange: function (e) { applyPatch({ uiFontWeight: e.target.value }); }
+                    }, [
+                      h('option', { value: 'default', selected: s.uiFontWeight === 'default', text: uiText(lang, '字重: 默认', 'Weight: Default') }),
+                      h('option', { value: '400', selected: s.uiFontWeight === '400', text: 'Regular (400)' }),
+                      h('option', { value: '500', selected: s.uiFontWeight === '500', text: 'Medium (500)' })
+                    ])
+                  ]
+                )];
+              }
             },
-            onCommit: function (v) { applyPatch({ sidebarRunningBeamSpeed: v }); }
-          })
-        ])
-      ]));
+            {
+              id: 'compactLayout',
+              keywords: 'compact spacing 紧凑排版 间距 density',
+              render: function () {
+                return [mkGroupRow(
+                  uiText(lang, '紧凑排版', 'Compact spacing'),
+                  uiText(lang, '适度收紧对话正文行高与段落垂直间距，同屏显示更多内容', 'Slightly tighten line height and vertical spacing in threads'),
+                  mkSwitch(s.compactLayout, function (v) { applyPatch({ compactLayout: v }); })
+                )];
+              }
+            },
+            {
+              id: 'userBubbleTint',
+              keywords: 'user bubble tint custom color preview 用户消息 气泡 着色 自定义 颜色 强度 预览',
+              render: function () {
+                var out = [mkGroupRow(
+                  uiText(lang, '用户消息气泡着色', 'User message bubble tint'),
+                  uiText(lang, '为用户发出的消息气泡添加低饱和底色与细边框，长对话中更易区分提问', 'Add a subtle low-saturation tint and hairline border to user message bubbles'),
+                  mkSwitch(s.userBubbleTintEnabled, function (v) { applyPatch({ userBubbleTintEnabled: v }); })
+                )];
+                if (s.userBubbleTintEnabled) {
+                  var curColor = s.userBubbleTintColor || '#3b82f6';
+                  var previewBubble = h('span', {
+                    className: 'cb-bubble-preview',
+                    'data-testid': 'cb-bubble-preview',
+                    style: {
+                      '--cb-bubble-tint': resolveBubbleTint(s),
+                      '--cb-bubble-strength': (s.userBubbleTintStrength || 22) + '%'
+                    },
+                    text: uiText(lang, '帮我检查一下这段实现有没有边界问题', 'Check if this implementation has any edge cases')
+                  });
+                  var colorInput = h('input', {
+                    type: 'color',
+                    value: curColor,
+                    'data-testid': 'cb-bubble-color-input',
+                    'aria-label': uiText(lang, '自定义颜色', 'Custom color')
+                  });
+                  colorInput.addEventListener('input', function () {
+                    var next = String(colorInput.value || '').trim();
+                    if (/^#[0-9a-fA-F]{6}$/.test(next)) {
+                      state.settings.userBubbleTintPreset = 'custom';
+                      state.settings.userBubbleTintColor = next;
+                      previewBubble.style.setProperty('--cb-bubble-tint', next);
+                      if (ctx.onLivePreview) ctx.onLivePreview({ userBubbleTintPreset: 'custom', userBubbleTintColor: next });
+                    }
+                  });
+                  colorInput.addEventListener('change', function () {
+                    var next = String(colorInput.value || '').trim();
+                    if (/^#[0-9a-fA-F]{6}$/.test(next)) {
+                      applyPatch({ userBubbleTintPreset: 'custom', userBubbleTintColor: next });
+                    }
+                  });
+                  var colorPill = h('label', {
+                    className: 'cb-bubble-color-pill',
+                    'data-active': s.userBubbleTintPreset === 'custom' ? 'true' : 'false',
+                    'data-testid': 'cb-bubble-preset-custom'
+                  }, [
+                    h('span', {
+                      className: 'cb-swatch-dot',
+                      style: {
+                        background: s.userBubbleTintPreset === 'custom'
+                          ? curColor
+                          : 'conic-gradient(from 180deg,#52647A,#3b82f6,#10b981,#f59e0b,#8b5cf6,#f43f5e)'
+                      }
+                    }),
+                    h('span', { text: uiText(lang, '自定义', 'Custom') }),
+                    colorInput
+                  ]);
 
-      addItem('effects', 'sidebar monitor unread badge keep read 侧栏 任务监控 未读 标题 已读保留', h('div', { className: 'cb-setting-row' }, [
-        h('div', {}, [
-          h('div', { className: 'cb-setting-title', text: uiText(lang, '侧栏顶部任务监控 & 未读栏目', 'Sidebar monitor & unread section') }),
-          h('div', { className: 'cb-setting-desc', text: uiText(lang, '在侧栏顶部置顶进行中/未读已完成任务，可选已读保留手动清理并在窗口标题显示未读数 (N)', 'Pin running & unread threads at sidebar top, optionally retain read items, and show (N) in title') })
-        ]),
-        h('div', { className: 'cb-control-group' }, [
-          mkSwatches([
-            { value: 'mon', label: uiText(lang, '监控分组', 'Monitor'), active: s.sidebarMonitorGroup, chip: true },
-            { value: 'unread', label: uiText(lang, '未读栏目', 'Unread'), active: s.sidebarUnreadSection, chip: true },
-            { value: 'keepRead', label: uiText(lang, '已读保留', 'Keep read'), active: Boolean(s.sidebarKeepReadInMonitor), chip: true },
-            { value: 'badge', label: uiText(lang, '标题未读(N)', 'Title (N)'), active: s.taskbarUnreadBadge, chip: true }
-          ], '', function (v) {
-            if (v === 'mon') applyPatch({ sidebarMonitorGroup: !s.sidebarMonitorGroup });
-            if (v === 'unread') applyPatch({ sidebarUnreadSection: !s.sidebarUnreadSection });
-            if (v === 'keepRead') applyPatch({ sidebarKeepReadInMonitor: !s.sidebarKeepReadInMonitor });
-            if (v === 'badge') applyPatch({ taskbarUnreadBadge: !s.taskbarUnreadBadge });
-          })
-        ])
-      ]));
-
-      // --- 3. Stats & Quota ---
-      var quotaModeVal = s.composerQuotaIndicator ? (s.composerQuotaWindow || 'dual') : 'off';
-      addItem('stats', 'composer quota window 5h weekly dual hidden 输入框 额度 显示 5小时 每周 隐藏', h('div', { className: 'cb-setting-row' }, [
-        h('div', {}, [
-          h('div', { className: 'cb-setting-title', text: uiText(lang, '输入框额度显示', 'Composer quota display') }),
-          h('div', { className: 'cb-setting-desc', text: uiText(lang, '选择输入框右下角显示的额度维度（双环或单独显示 5 小时 / 每周额度）', 'Choose which quota window(s) appear in the composer pill') })
-        ]),
-        h('div', { className: 'cb-control-group' }, [
-          mkSwatches([
-            { value: 'dual', label: uiText(lang, '5h + 周', '5h + 7d'), active: quotaModeVal === 'dual', chip: true },
-            { value: '5h', label: uiText(lang, '仅 5 小时', '5h only'), active: quotaModeVal === '5h', chip: true },
-            { value: 'weekly', label: uiText(lang, '仅每周', 'Weekly only'), active: quotaModeVal === 'weekly', chip: true },
-            { value: 'auto', label: uiText(lang, '自动较低项', 'Auto lower'), active: quotaModeVal === 'auto', chip: true },
-            { value: 'off', label: uiText(lang, '隐藏', 'Hidden'), active: quotaModeVal === 'off', chip: true }
-          ], '', function (v) {
-            if (v === 'off') applyPatch({ composerQuotaIndicator: false });
-            else applyPatch({ composerQuotaIndicator: true, composerQuotaWindow: v });
-          })
-        ])
-      ]));
-
-      addItem('stats', 'composer telemetry context speed muted icon only 上下文 速度 静谧灰 仅图标 指示器', h('div', { className: 'cb-setting-row' }, [
-        h('div', {}, [
-          h('div', { className: 'cb-setting-title', text: uiText(lang, '上下文 / 速度指示器与外观', 'Context, Speed & Pill Style') }),
-          h('div', { className: 'cb-setting-desc', text: uiText(lang, '控制上下文圆环、吞吐速度胶囊以及静谧灰/仅图标极简样式', 'Toggle context ring, throughput pill, muted monochrome, or icon-only mode') })
-        ]),
-        h('div', { className: 'cb-control-group' }, [
-          mkSwatches([
-            { value: 'ctx', label: uiText(lang, '上下文', 'Context'), active: s.composerContextRing, chip: true },
-            { value: 'spd', label: uiText(lang, '速度', 'Speed'), active: s.composerSpeedStats, chip: true },
-            { value: 'muted', label: uiText(lang, '静谧灰', 'Muted'), active: s.composerMutedStyle, chip: true },
-            { value: 'iconOnly', label: uiText(lang, '仅图标', 'Icon only'), active: s.composerIconOnly, chip: true }
-          ], '', function (v) {
-            if (v === 'ctx') applyPatch({ composerContextRing: !s.composerContextRing });
-            if (v === 'spd') applyPatch({ composerSpeedStats: !s.composerSpeedStats });
-            if (v === 'muted') applyPatch({ composerMutedStyle: !s.composerMutedStyle });
-            if (v === 'iconOnly') applyPatch({ composerIconOnly: !s.composerIconOnly });
-          })
-        ])
-      ]));
-
-      addItem('stats', 'turn stats footer 对话 底栏统计', h('div', { className: 'cb-setting-row' }, [
-        h('div', {}, [
-          h('div', { className: 'cb-setting-title', text: uiText(lang, '底栏统计', 'Turn Stats') }),
-          h('div', { className: 'cb-setting-desc', text: uiText(lang, '在会话末尾显示用量和速度', 'Show usage and generation speed at the end of the conversation') })
-        ]),
-        h('div', { className: 'cb-control-group' }, [
-          mkSwitch(s.turnStatsFooter, function (v) { applyPatch({ turnStatsFooter: v }); })
-        ])
-      ]));
-
-      addItem('stats', 'number unit currency usd cny 计数单位 币种 汇率', h('div', { className: 'cb-setting-row' }, [
-        h('div', {}, [
-          h('div', { className: 'cb-setting-title', text: uiText(lang, '计数单位与显示币种', 'Number Units & Currency') }),
-          h('div', { className: 'cb-setting-desc', text: uiText(lang, '切换 Token 缩写格式（K/M/B 或 万/亿）与参考费用币种', 'Choose token abbreviation format and cost display currency') })
-        ]),
-        h('div', { className: 'cb-control-group' }, [
-          h('select', {
-            className: 'cb-select',
-            onChange: function (e) { applyPatch({ numberUnit: e.target.value }); }
-          }, [
-            h('option', { value: 'intl', selected: s.numberUnit === 'intl', text: 'K / M / B' }),
-            h('option', { value: 'zh', selected: s.numberUnit === 'zh', text: uiText(lang, '万 / 亿', '10K / 100M (CJK)') })
-          ]),
-          h('select', {
-            className: 'cb-select',
-            onChange: function (e) { applyPatch({ currency: e.target.value }); }
-          }, ['USD', 'CNY', 'EUR', 'JPY', 'HKD', 'TWD', 'GBP'].map(function (c) {
-            return h('option', { value: c, selected: s.currency === c, text: c });
-          }))
-        ])
-      ]));
-
-      // --- 4. Custom CSS ---
-      var activePresetMeta = (CB.THEME_PRESETS || []).find(function (t) { return t.id === (s.themePreset || 'default'); });
-      var presetHint = s.themePreset && s.themePreset !== 'default' && activePresetMeta
-        ? uiText(lang, '当前预设「' + activePresetMeta.zh + '」，此处自定义 CSS 将叠加生效', 'Preset "' + activePresetMeta.en + '" is active; custom.css layers on top')
-        : '';
-      var cssCard = h('div', { className: 'cb-card' }, [
-        h('div', { className: 'cb-pop-head', style: { padding: '0 0 8px' } }, [
-          h('div', {}, [
-            h('span', { className: 'cb-setting-title', text: uiText(lang, '自定义样式 (custom.css)', 'Custom CSS (custom.css)') }),
-            presetHint && h('div', { className: 'cb-setting-desc', text: presetHint })
-          ]),
-          mkSwitch(s.customCssEnabled, function (v) { applyPatch({ customCssEnabled: v }); })
-        ]),
-        (function () {
-          var ta = h('textarea', { className: 'cb-textarea', placeholder: '/* Custom CSS injected into Codex Desktop */' });
-          ta.value = state.customCss || '';
-          function persistCss() {
-            if (state.cssTimer) {
-              clearTimeout(state.cssTimer);
-              state.cssTimer = 0;
+                  out.push(mkSubDrawer([
+                    h('div', { className: 'cb-sub-row' }, [
+                      h('div', {}, [
+                        h('div', { className: 'cb-sub-title', text: uiText(lang, '气泡颜色', 'Bubble color') })
+                      ]),
+                      h('div', { className: 'cb-swatch-row' }, [
+                        mkSwatches([
+                          { value: 'accent', label: uiText(lang, '强调色', 'Accent'), dot: 'var(--cb-primary)' },
+                          { value: 'blue', label: uiText(lang, '天蓝', 'Blue'), dot: '#3b82f6' },
+                          { value: 'emerald', label: uiText(lang, '翡翠', 'Emerald'), dot: '#10b981' },
+                          { value: 'violet', label: uiText(lang, '紫罗兰', 'Violet'), dot: '#8b5cf6' },
+                          { value: 'amber', label: uiText(lang, '琥珀', 'Amber'), dot: '#f59e0b' },
+                          { value: 'rose', label: uiText(lang, '玫瑰', 'Rose'), dot: '#f43f5e' }
+                        ], s.userBubbleTintPreset, function (v) { applyPatch({ userBubbleTintPreset: v }); }),
+                        colorPill
+                      ])
+                    ]),
+                    h('div', { className: 'cb-sub-row cb-sub-row-sep' }, [
+                      h('div', { className: 'cb-sub-title', text: uiText(lang, '混合强度', 'Blend strength') }),
+                      mkSlider({
+                        min: 10,
+                        max: 100,
+                        step: 2,
+                        value: s.userBubbleTintStrength,
+                        formatValue: function (v) { return v === 100 ? uiText(lang, '100% 实色', '100% Solid') : v + '%'; },
+                        onLive: function (v) {
+                          state.settings.userBubbleTintStrength = v;
+                          document.documentElement.style.setProperty('--cb-bubble-strength', v + '%');
+                          previewBubble.style.setProperty('--cb-bubble-strength', v + '%');
+                        },
+                        onCommit: function (v) { applyPatch({ userBubbleTintStrength: v }); }
+                      })
+                    ]),
+                    h('div', { className: 'cb-bubble-stage' }, [previewBubble])
+                  ]));
+                }
+                return out;
+              }
+            },
+            {
+              id: 'customCss',
+              keywords: 'custom css stylesheet 自定义 样式',
+              render: function () {
+                var activePresetMeta = (CB.THEME_PRESETS || []).find(function (t) { return t.id === (s.themePreset || 'default'); });
+                var presetHint = s.themePreset && s.themePreset !== 'default' && activePresetMeta
+                  ? uiText(lang, '当前预设「' + activePresetMeta.zh + '」，此处自定义 CSS 将叠加生效', 'Preset "' + activePresetMeta.en + '" is active; custom.css layers on top')
+                  : uiText(lang, '持久化保存为 ~/.codex-beauty/custom.css，输入后自动热生效', 'Saved locally in ~/.codex-beauty/custom.css and hot-reloaded automatically');
+                var out = [mkGroupRow(
+                  uiText(lang, '自定义样式 (custom.css)', 'Custom CSS (custom.css)'),
+                  presetHint,
+                  mkSwitch(s.customCssEnabled, function (v) { applyPatch({ customCssEnabled: v }); })
+                )];
+                if (s.customCssEnabled) {
+                  var ta = h('textarea', { className: 'cb-textarea', placeholder: '/* Custom CSS injected into Codex Desktop */' });
+                  ta.value = state.customCss || '';
+                  function persistCss() {
+                    if (state.cssTimer) {
+                      clearTimeout(state.cssTimer);
+                      state.cssTimer = 0;
+                    }
+                    if (!state.cssDirty) return;
+                    state.cssDirty = false;
+                    Promise.resolve(ctx.onSaveCustomCss(state.customCss)).catch(function () {});
+                  }
+                  ta.addEventListener('input', function () {
+                    state.customCss = ta.value;
+                    state.cssDirty = true;
+                    if (ctx.onLiveCustomCss) ctx.onLiveCustomCss(state.customCss);
+                    if (state.cssTimer) clearTimeout(state.cssTimer);
+                    state.cssTimer = setTimeout(persistCss, 350);
+                  });
+                  ta.addEventListener('blur', persistCss);
+                  out.push(mkSubDrawer([ta]));
+                }
+                return out;
+              }
             }
-            if (!state.cssDirty) return;
-            state.cssDirty = false;
-            Promise.resolve(ctx.onSaveCustomCss(state.customCss)).catch(function () {});
-          }
-          ta.addEventListener('input', function () {
-            state.customCss = ta.value;
-            state.cssDirty = true;
-            if (ctx.onLiveCustomCss) ctx.onLiveCustomCss(state.customCss);
-            if (state.cssTimer) clearTimeout(state.cssTimer);
-            state.cssTimer = setTimeout(persistCss, 350);
-          });
-          ta.addEventListener('blur', persistCss);
-          return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } }, [
-            ta,
-            h('div', { style: { display: 'flex', justifyContent: 'flex-end', alignItems: 'center' } }, [
-              h('button', {
-                type: 'button',
-                className: 'cb-btn',
-                'data-testid': 'cb-reset-btn',
-                onClick: function () { ctx.onResetSettings().then(function (d) { if (d) { state.settings = d; render(); } }); },
-                text: uiText(lang, '恢复默认设置', 'Reset defaults')
-              })
-            ])
-          ]);
-        })()
-      ]);
-      addItem('css', 'custom css stylesheet reset defaults 自定义 样式 重置 恢复默认', cssCard);
+          ]
+        },
+        {
+          id: 'general-wallpaper',
+          category: 'general',
+          custom: true,
+          keywords: 'wallpaper background image card 壁纸 背景 图片 卡片',
+          render: renderWallpaperCard
+        },
+        {
+          id: 'beams-effects',
+          category: 'beams',
+          title: uiText(lang, '流光与动效', 'Beams & halos'),
+          items: [
+            {
+              id: 'composerWorkingBeam',
+              keywords: 'working composer beam webgl palette speed preview 流光 输入框 配色 速度 预览',
+              render: function () {
+                var out = [mkGroupRow(
+                  uiText(lang, '工作时输入框流光 (WebGL SDF)', 'Working Composer Border Beam'),
+                  uiText(lang, 'Codex 生成时沿圆角边框旋转流光，空闲时自动淡出零占用', 'Animated SDF border glow when Codex is generating; fades out idle'),
+                  mkSwitch(s.composerWorkingBeam, function (v) { applyPatch({ composerWorkingBeam: v }); })
+                )];
+                if (s.composerWorkingBeam) {
+                  out.push(mkSubDrawer([
+                    h('div', { className: 'cb-sub-row' }, [
+                      h('div', {}, [
+                        h('div', { className: 'cb-sub-title', text: uiText(lang, '流光配色', 'Beam palette') }),
+                        h('div', { className: 'cb-setting-desc', text: uiText(lang, '选择工作时输入框流光光环的色板', 'Choose the color palette for the working composer beam') })
+                      ]),
+                      mkSwatches(palettes, s.composerWorkingBeamPalette, function (v) { applyPatch({ composerWorkingBeamPalette: v }); })
+                    ]),
+                    h('div', { className: 'cb-sub-row cb-sub-row-sep' }, [
+                      h('div', { className: 'cb-sub-title', text: uiText(lang, '流光速度', 'Beam speed') }),
+                      mkSlider({
+                        min: 25,
+                        max: 200,
+                        step: 5,
+                        value: s.composerWorkingBeamSpeed,
+                        formatValue: function (v) { return (v / 100).toFixed(2) + 'x'; },
+                        onLive: function (v) {
+                          state.settings.composerWorkingBeamSpeed = v;
+                          if (ctx.onLivePreview) ctx.onLivePreview({ composerWorkingBeamSpeed: v });
+                        },
+                        onCommit: function (v) { applyPatch({ composerWorkingBeamSpeed: v }); }
+                      })
+                    ]),
+                    h('div', { className: 'cb-sub-row cb-sub-row-sep' }, [
+                      h('div', {}, [
+                        h('div', { className: 'cb-sub-title', text: uiText(lang, '试用预览', 'Live preview') }),
+                        h('div', { className: 'cb-setting-desc', text: state.beamPreview ? uiText(lang, '预览中：返回对话即可看到输入框旋转流光', 'Preview active on composer frame') : uiText(lang, '空闲时也可强制预览流光效果', 'Force-show composer beam while idle') })
+                      ]),
+                      h('button', {
+                        type: 'button',
+                        className: state.beamPreview ? 'cb-btn cb-btn-primary' : 'cb-btn',
+                        onClick: function () {
+                          state.beamPreview = !state.beamPreview;
+                          if (ctx.onToggleBeamPreview) ctx.onToggleBeamPreview(state.beamPreview);
+                          render();
+                        },
+                        text: state.beamPreview ? uiText(lang, '停止预览', 'Stop preview') : uiText(lang, '试用预览', 'Try preview')
+                      })
+                    ])
+                  ]));
+                }
+                return out;
+              }
+            },
+            {
+              id: 'composerQuotaHalo',
+              keywords: 'composer quota halo 额度 光环 外框 5h weekly 周期 颜色',
+              render: function () {
+                var out = [mkGroupRow(
+                  uiText(lang, '输入框外框额度光环', 'Composer Quota Halo'),
+                  uiText(lang, '沿输入框外框弧度显示指定周期的剩余额度进度条', 'Progress halo around the composer proportional to remaining quota'),
+                  mkSwitch(s.composerQuotaHalo, function (v) { applyPatch({ composerQuotaHalo: v }); })
+                )];
+                if (s.composerQuotaHalo) {
+                  out.push(mkSubDrawer([
+                    h('div', { className: 'cb-sub-row' }, [
+                      h('div', {}, [
+                        h('div', { className: 'cb-sub-title', text: uiText(lang, '光环额度周期', 'Quota halo window') }),
+                        h('div', { className: 'cb-setting-desc', text: uiText(lang, '自动模式取 5 小时与周限额中较低一项', 'Auto tracks the lower of 5-hour and weekly limits') })
+                      ]),
+                      h('select', {
+                        className: 'cb-select',
+                        onChange: function (e) { applyPatch({ composerQuotaHaloWindow: e.target.value }); }
+                      }, [
+                        h('option', { value: 'auto', selected: s.composerQuotaHaloWindow === 'auto', text: uiText(lang, '自动（较低项）', 'Auto (lower)') }),
+                        h('option', { value: '5h', selected: s.composerQuotaHaloWindow === '5h', text: uiText(lang, '5 小时限额', '5-hour limit') }),
+                        h('option', { value: 'weekly', selected: s.composerQuotaHaloWindow === 'weekly', text: uiText(lang, '周限额', 'Weekly limit') })
+                      ])
+                    ]),
+                    h('div', { className: 'cb-sub-row cb-sub-row-sep' }, [
+                      h('div', { className: 'cb-sub-title', text: uiText(lang, '光环配色', 'Halo tone') }),
+                      h('select', {
+                        className: 'cb-select',
+                        onChange: function (e) { applyPatch({ composerQuotaHaloTone: e.target.value }); }
+                      }, [
+                        h('option', { value: 'semantic', selected: s.composerQuotaHaloTone === 'semantic', text: uiText(lang, '语义彩色', 'Semantic') }),
+                        h('option', { value: 'monochrome', selected: s.composerQuotaHaloTone === 'monochrome', text: uiText(lang, '静谧单色', 'Monochrome') })
+                      ])
+                    ])
+                  ]));
+                }
+                return out;
+              }
+            },
+            {
+              id: 'sidebarRunningBeam',
+              keywords: 'sidebar running beam sync spinner 侧栏 流光 扫光 脉冲 琥珀 隐藏 旋转',
+              render: function () {
+                var out = [mkGroupRow(
+                  uiText(lang, '侧栏运行中会话流光', 'Sidebar Running Session Beam'),
+                  uiText(lang, '围绕侧栏运行中会话显示流光边框，等待确认时自动切换为琥珀色', 'Highlights active sidebar threads with sweep or pulse beam; amber when awaiting approval'),
+                  mkSwitch(s.sidebarRunningBeam, function (v) { applyPatch({ sidebarRunningBeam: v }); })
+                )];
+                if (s.sidebarRunningBeam) {
+                  var effPal = s.sidebarRunningBeamPalette === 'sync'
+                    ? (s.composerWorkingBeamPalette || 'gemini')
+                    : (s.sidebarRunningBeamPalette || 'gemini');
+                  var sbStyle = s.sidebarRunningBeamStyle || 'sweep';
+                  var sbSpeed = (Number(s.sidebarRunningBeamSpeed) || 100) / 100;
+                  var sampleEl = h('div', {
+                    className: 'cb-beam-sample',
+                    'data-testid': 'cb-sidebar-beam-stage',
+                    style: { '--cb-sb-speed': String(sbSpeed) }
+                  }, [
+                    h('span', { className: 'cb-run-dot', 'data-state': 'running' }),
+                    h('span', { className: 'cb-run-title', text: uiText(lang, '预览：进行中的会话', 'Preview: Active conversation') }),
+                    h('span', { className: 'cb-badge cb-badge-primary', text: uiText(lang, '进行中', 'Running') })
+                  ]);
+                  if (CB.resolveSidebarStops && CB.createSidebarBeamLayer) {
+                    var stops = CB.resolveSidebarStops(effPal, 'ok');
+                    for (var si = 0; si < 6; si++) {
+                      sampleEl.style.setProperty('--cb-stop-' + si, stops[si]);
+                    }
+                    sampleEl.appendChild(CB.createSidebarBeamLayer(sbStyle));
+                  }
 
-      // Sub-tab bar + persistent search input
+                  out.push(mkSubDrawer([
+                    h('div', { className: 'cb-sub-row' }, [
+                      h('div', {}, [
+                        h('div', { className: 'cb-sub-title', text: uiText(lang, '流光样式', 'Beam style') }),
+                        h('div', { className: 'cb-setting-desc', text: uiText(lang, '选择底部扫光、内发光脉冲或外光晕脉冲动效', 'Choose bottom sweep, inner pulse, or outer pulse glow') })
+                      ]),
+                      h('select', {
+                        className: 'cb-select',
+                        onChange: function (e) { applyPatch({ sidebarRunningBeamStyle: e.target.value }); }
+                      }, [
+                        h('option', { value: 'sweep', selected: sbStyle === 'sweep', text: uiText(lang, '底部扫光', 'Bottom sweep') }),
+                        h('option', { value: 'inner-pulse', selected: sbStyle === 'inner-pulse', text: uiText(lang, '内发光脉冲', 'Inner pulse') }),
+                        h('option', { value: 'outer-pulse', selected: sbStyle === 'outer-pulse', text: uiText(lang, '外光晕脉冲', 'Outer pulse') })
+                      ])
+                    ]),
+                    h('div', { className: 'cb-sub-row cb-sub-row-sep' }, [
+                      h('div', { className: 'cb-sub-title', text: uiText(lang, '侧栏流光配色', 'Sidebar beam palette') }),
+                      mkSwatches(sbPalettes, s.sidebarRunningBeamPalette || 'gemini', function (v) { applyPatch({ sidebarRunningBeamPalette: v }); })
+                    ]),
+                    h('div', { className: 'cb-sub-row cb-sub-row-sep' }, [
+                      h('div', { className: 'cb-sub-title', text: uiText(lang, '侧栏流光速度', 'Sidebar beam speed') }),
+                      mkSlider({
+                        min: 25,
+                        max: 200,
+                        step: 5,
+                        value: s.sidebarRunningBeamSpeed,
+                        formatValue: function (v) { return (v / 100).toFixed(2) + 'x'; },
+                        onLive: function (v) {
+                          state.settings.sidebarRunningBeamSpeed = v;
+                          sampleEl.style.setProperty('--cb-sb-speed', String(v / 100));
+                          if (ctx.onLivePreview) ctx.onLivePreview({ sidebarRunningBeamSpeed: v });
+                        },
+                        onCommit: function (v) { applyPatch({ sidebarRunningBeamSpeed: v }); }
+                      })
+                    ]),
+                    h('div', { className: 'cb-beam-stage' }, [sampleEl]),
+                    h('div', { className: 'cb-sub-row cb-sub-row-sep' }, [
+                      h('div', {}, [
+                        h('div', { className: 'cb-sub-title', text: uiText(lang, '试用预览', 'Live preview') }),
+                        h('div', { className: 'cb-setting-desc', text: state.sidebarPreview ? uiText(lang, '左侧边栏已展示流光与进行中示例项', 'Showing sample beam in left sidebar') : uiText(lang, '空闲时在左侧边栏预览流光边框', 'Preview beam and monitor row in sidebar while idle') })
+                      ]),
+                      h('button', {
+                        type: 'button',
+                        className: state.sidebarPreview ? 'cb-btn cb-btn-primary' : 'cb-btn',
+                        onClick: function () {
+                          state.sidebarPreview = !state.sidebarPreview;
+                          if (ctx.onToggleSidebarPreview) ctx.onToggleSidebarPreview(state.sidebarPreview);
+                          render();
+                        },
+                        text: state.sidebarPreview ? uiText(lang, '停止预览', 'Stop preview') : uiText(lang, '试用预览', 'Try preview')
+                      })
+                    ]),
+                    mkSubToggleRow(
+                      uiText(lang, '隐藏原生运行中旋转图标', 'Hide native running spinner'),
+                      uiText(lang, '隐藏侧栏运行中会话行内置的加载旋转指示器', 'Hide native loading spinners on running sidebar rows'),
+                      Boolean(s.sidebarHideNativeSpinner),
+                      function (v) { applyPatch({ sidebarHideNativeSpinner: v }); },
+                      'cb-setting-row-hide-spinner',
+                      true
+                    )
+                  ]));
+                }
+                return out;
+              }
+            }
+          ]
+        },
+        {
+          id: 'beams-sidebar',
+          category: 'beams',
+          title: uiText(lang, '侧栏与布局', 'Sidebar & layout'),
+          items: [
+            {
+              id: 'sidebarMonitorGroup',
+              keywords: 'sidebar monitor unread keep read 侧栏 任务监控 未读 已读保留',
+              render: function () {
+                var out = [mkGroupRow(
+                  uiText(lang, '侧栏顶部任务监控分组', 'Sidebar running monitor group'),
+                  uiText(lang, '在侧栏顶部置顶展示进行中会话与等待确认提醒，空闲自动隐藏', 'Pin active threads and approval alerts at the sidebar top'),
+                  mkSwitch(s.sidebarMonitorGroup, function (v) { applyPatch({ sidebarMonitorGroup: v }); })
+                )];
+                if (s.sidebarMonitorGroup) {
+                  out.push(mkSubDrawer([
+                    mkSubToggleRow(
+                      uiText(lang, '在顶部分组保留未读会话', 'Keep unread chats in top group'),
+                      uiText(lang, '后台完成尚未查看的会话留在顶部分组，查看已读后自动移出', 'Keep finished unread threads pinned until viewed'),
+                      s.sidebarUnreadSection,
+                      function (v) { applyPatch({ sidebarUnreadSection: v }); }
+                    ),
+                    mkSubToggleRow(
+                      uiText(lang, '在顶部分组保留已查看会话', 'Keep read chats in top group'),
+                      uiText(lang, '已查看的会话留在「已读保留」分组（上限 20 条），可单条移除或清空', 'Keep viewed threads in Recently Read (max 20) until manually cleared'),
+                      Boolean(s.sidebarKeepReadInMonitor),
+                      function (v) { applyPatch({ sidebarKeepReadInMonitor: v }); },
+                      null,
+                      true
+                    )
+                  ]));
+                }
+                return out;
+              }
+            },
+            {
+              id: 'taskbarUnreadBadge',
+              keywords: 'taskbar badge unread 标题 未读 窗口',
+              render: function () {
+                return [mkGroupRow(
+                  uiText(lang, '窗口标题未读提醒 (N)', 'Window title unread badge (N)'),
+                  uiText(lang, '后台会话完成时在窗口与任务栏标题前显示未读数字', 'Show unread count prefix in the Codex window title'),
+                  mkSwitch(s.taskbarUnreadBadge, function (v) { applyPatch({ taskbarUnreadBadge: v }); })
+                )];
+              }
+            },
+            {
+              id: 'multiWindowActions',
+              keywords: 'multi window new window popout 多开 新窗口 中键 并排',
+              render: function () {
+                return [mkGroupRow(
+                  uiText(lang, '多开窗口快捷按钮', 'Multi-window quick actions'),
+                  uiText(lang, '在左侧导航栏增加「新建聊天窗口」按钮，并在侧栏会话行提供悬停新窗口打开及中键直开', 'Add a New Window rail button plus hover pop-out & middle-click actions on sidebar threads'),
+                  mkSwitch(s.multiWindowActions !== false, function (v) { applyPatch({ multiWindowActions: v }); })
+                )];
+              }
+            }
+          ]
+        },
+        {
+          id: 'features-telemetry',
+          category: 'features',
+          title: uiText(lang, '统计与指示器', 'Telemetry & indicators'),
+          items: [
+            {
+              id: 'numberUnit',
+              keywords: 'number unit token 计数单位 万 亿',
+              render: function () {
+                return [mkGroupRow(
+                  uiText(lang, 'Token 计数单位', 'Token unit'),
+                  uiText(lang, '切换 Token 缩写格式：国际 K / M / B 或中文 万 / 亿', 'Choose abbreviated units for token counts'),
+                  h('select', {
+                    className: 'cb-select',
+                    onChange: function (e) { applyPatch({ numberUnit: e.target.value }); }
+                  }, [
+                    h('option', { value: 'intl', selected: s.numberUnit === 'intl', text: 'K / M / B' }),
+                    h('option', { value: 'zh', selected: s.numberUnit === 'zh', text: uiText(lang, '万 / 亿', '10K / 100M (CJK)') })
+                  ])
+                )];
+              }
+            },
+            {
+              id: 'currency',
+              keywords: 'currency usd cny eur jpy 币种 汇率 费用',
+              render: function () {
+                return [mkGroupRow(
+                  uiText(lang, '费用显示币种', 'Display currency'),
+                  uiText(lang, '切换概览、价格表与会话统计中参考费用的显示币种', 'Choose display currency for cost estimates across Overview, Pricing, and popovers'),
+                  h('select', {
+                    className: 'cb-select',
+                    onChange: function (e) { applyPatch({ currency: e.target.value }); }
+                  }, ['USD', 'CNY', 'EUR', 'JPY', 'HKD', 'TWD', 'GBP'].map(function (c) {
+                    return h('option', { value: c, selected: s.currency === c, text: c });
+                  }))
+                )];
+              }
+            },
+            {
+              id: 'composerContextRing',
+              keywords: 'composer context ring 上下文 圆环',
+              render: function () {
+                return [mkGroupRow(
+                  uiText(lang, '上下文圆环', 'Context ring'),
+                  uiText(lang, '在输入框底栏显示上下文窗口占用圆环与分类拆解浮窗', 'Show the context usage ring and category breakdown popover in the composer'),
+                  mkSwitch(s.composerContextRing, function (v) { applyPatch({ composerContextRing: v }); })
+                )];
+              }
+            },
+            {
+              id: 'composerSpeedStats',
+              keywords: 'composer speed stats tps 速度 码表 统计',
+              render: function () {
+                return [mkGroupRow(
+                  uiText(lang, '速度与统计', 'Speed & statistics'),
+                  uiText(lang, '在输入框底栏显示生成速度码表，点击或悬停查看吞吐趋势与缓存节省', 'Show the speedometer dial in the composer with throughput sparkline and cache savings'),
+                  mkSwitch(s.composerSpeedStats, function (v) { applyPatch({ composerSpeedStats: v }); })
+                )];
+              }
+            },
+            {
+              id: 'composerQuotaIndicator',
+              keywords: 'composer quota window 5h weekly dual hidden 输入框 额度 5小时 每周',
+              render: function () {
+                var out = [mkGroupRow(
+                  uiText(lang, '输入框额度指示器', 'Composer quota indicator'),
+                  uiText(lang, '在输入框底栏显示 5 小时与每周剩余额度双环，悬停查看 7 天节奏规划', 'Show 5h & weekly quota rings in the composer with 7-day pace details'),
+                  mkSwitch(s.composerQuotaIndicator, function (v) { applyPatch({ composerQuotaIndicator: v }); })
+                )];
+                if (s.composerQuotaIndicator) {
+                  out.push(mkSubDrawer([
+                    h('div', { className: 'cb-sub-row' }, [
+                      h('div', {}, [
+                        h('div', { className: 'cb-sub-title', text: uiText(lang, '额度周期维度', 'Quota window') }),
+                        h('div', { className: 'cb-setting-desc', text: uiText(lang, '选择显示双环或单独显示 5 小时 / 每周限额', 'Choose dual rings or single 5h / weekly limit') })
+                      ]),
+                      h('select', {
+                        className: 'cb-select',
+                        onChange: function (e) { applyPatch({ composerQuotaWindow: e.target.value }); }
+                      }, [
+                        h('option', { value: 'dual', selected: s.composerQuotaWindow === 'dual', text: uiText(lang, '5h + 周（双环）', '5h + Weekly') }),
+                        h('option', { value: 'auto', selected: s.composerQuotaWindow === 'auto', text: uiText(lang, '自动较低项', 'Auto (lower)') }),
+                        h('option', { value: '5h', selected: s.composerQuotaWindow === '5h', text: uiText(lang, '仅 5 小时', '5h only') }),
+                        h('option', { value: 'weekly', selected: s.composerQuotaWindow === 'weekly', text: uiText(lang, '仅每周', 'Weekly only') })
+                      ])
+                    ])
+                  ]));
+                }
+                return out;
+              }
+            },
+            {
+              id: 'composerIndicatorTone',
+              keywords: 'muted icon only 静谧灰 仅图标 底栏 指标 样式',
+              render: function () {
+                if (!s.composerContextRing && !s.composerSpeedStats && !s.composerQuotaIndicator) return [];
+                return [mkSubDrawer([
+                  h('div', { className: 'cb-sub-row' }, [
+                    h('div', {}, [
+                      h('div', { className: 'cb-sub-title', text: uiText(lang, '底栏指标样式', 'Composer indicator style') }),
+                      h('div', { className: 'cb-setting-desc', text: uiText(lang, '切换语义彩色或低干扰静谧灰样式', 'Choose semantic colors or muted monochrome for composer indicators') })
+                    ]),
+                    h('select', {
+                      className: 'cb-select',
+                      onChange: function (e) { applyPatch({ composerMutedStyle: e.target.value === 'muted' }); }
+                    }, [
+                      h('option', { value: 'semantic', selected: !s.composerMutedStyle, text: uiText(lang, '语义彩色', 'Semantic') }),
+                      h('option', { value: 'muted', selected: Boolean(s.composerMutedStyle), text: uiText(lang, '静谧灰', 'Muted gray') })
+                    ])
+                  ]),
+                  mkSubToggleRow(
+                    uiText(lang, '仅显示图标', 'Icon only'),
+                    uiText(lang, '隐藏底栏百分比与 tok/s 文本标签，仅保留极简图标', 'Hide inline percentages and tok/s labels, keeping minimal icons'),
+                    Boolean(s.composerIconOnly),
+                    function (v) { applyPatch({ composerIconOnly: v }); },
+                    null,
+                    true
+                  )
+                ])];
+              }
+            },
+            {
+              id: 'turnStatsFooter',
+              keywords: 'turn stats footer 对话 底栏统计',
+              render: function () {
+                return [mkGroupRow(
+                  uiText(lang, '会话末尾底栏统计', 'Turn footer telemetry'),
+                  uiText(lang, '在对话末尾展示所用模型、缓存命中率、Token 用量、生成速度与估算费用', 'Show model, cache hit rate, tokens, speed, and cost at the end of the thread'),
+                  mkSwitch(s.turnStatsFooter, function (v) { applyPatch({ turnStatsFooter: v }); })
+                )];
+              }
+            }
+          ]
+        },
+        {
+          id: 'system-config',
+          category: 'system',
+          title: uiText(lang, '配置与维护', 'Config & reset'),
+          items: [
+            {
+              id: 'configTransfer',
+              keywords: 'export import backup reset defaults 导出 导入 备份 恢复默认 设置',
+              render: function () {
+                var importInput = h('input', {
+                  type: 'file',
+                  accept: '.json,application/json',
+                  'data-testid': 'cb-import-settings-input',
+                  style: { display: 'none' }
+                });
+                importInput.addEventListener('change', function () {
+                  var file = importInput.files && importInput.files[0];
+                  importInput.value = '';
+                  if (!file) return;
+                  state.configBusy = true;
+                  state.configFeedback = null;
+                  render();
+                  var reader = new FileReader();
+                  reader.onload = function () {
+                    try {
+                      var parsed = JSON.parse(String(reader.result || '{}'));
+                      var nextSettings = (parsed && typeof parsed.settings === 'object' && !Array.isArray(parsed.settings))
+                        ? parsed.settings
+                        : (parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null);
+                      if (!nextSettings) throw new Error('Invalid JSON');
+                      var nextCss = parsed && typeof parsed.customCss === 'string' ? parsed.customCss : null;
+                      ctx.onUpdateSettings(nextSettings).then(function (updated) {
+                        if (nextCss != null && ctx.onSaveCustomCss) {
+                          state.customCss = nextCss;
+                          return ctx.onSaveCustomCss(nextCss).then(function () { return updated; });
+                        }
+                        return updated;
+                      }).then(function (updated) {
+                        state.configBusy = false;
+                        if (updated) state.settings = Object.assign({}, updated);
+                        state.configFeedback = { tone: 'ok', text: uiText(lang, '已导入配置并热生效', 'Settings imported and applied') };
+                        render();
+                      }).catch(function (err) {
+                        state.configBusy = false;
+                        state.configFeedback = { tone: 'error', text: (err && err.message) || uiText(lang, '导入失败', 'Import failed') };
+                        render();
+                      });
+                    } catch (_e) {
+                      state.configBusy = false;
+                      state.configFeedback = { tone: 'error', text: uiText(lang, '配置文件格式无效', 'Invalid JSON settings file') };
+                      render();
+                    }
+                  };
+                  reader.readAsText(file);
+                });
+
+                function doExport() {
+                  try {
+                    var payload = JSON.stringify({
+                      version: 1,
+                      exportedAt: new Date().toISOString(),
+                      settings: state.settings,
+                      customCss: state.customCss || ''
+                    }, null, 2);
+                    var blob = new Blob([payload], { type: 'application/json' });
+                    var url = URL.createObjectURL(blob);
+                    var a = document.createElement('a');
+                    a.href = url;
+                    a.download = 'codex-beauty-settings.json';
+                    document.body.appendChild(a);
+                    a.click();
+                    document.body.removeChild(a);
+                    setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+                    state.configFeedback = { tone: 'ok', text: uiText(lang, '已导出 codex-beauty-settings.json', 'Exported codex-beauty-settings.json') };
+                    render();
+                  } catch (err) {
+                    state.configFeedback = { tone: 'error', text: (err && err.message) || uiText(lang, '导出失败', 'Export failed') };
+                    render();
+                  }
+                }
+
+                return [h('div', { className: 'cb-group-row', 'data-testid': 'cb-setting-row-configTransfer' }, [
+                  h('div', { style: { minWidth: 0, flex: '1 1 240px' } }, [
+                    h('div', { className: 'cb-setting-title', text: uiText(lang, '配置备份与重置', 'Settings backup & reset') }),
+                    h('div', { className: 'cb-setting-desc', text: uiText(lang, '导出或导入 JSON 配置文件（含自定义 CSS），或将所有设置恢复默认值', 'Export or import a JSON backup (including custom.css), or restore defaults') }),
+                    state.configFeedback && h('div', {
+                      className: 'cb-config-feedback',
+                      'data-tone': state.configFeedback.tone,
+                      text: state.configFeedback.text
+                    })
+                  ]),
+                  h('div', { className: 'cb-control-group' }, [
+                    importInput,
+                    h('button', {
+                      type: 'button',
+                      className: 'cb-btn',
+                      'data-testid': 'cb-export-settings-btn',
+                      disabled: state.configBusy,
+                      onClick: doExport,
+                      text: uiText(lang, '导出配置', 'Export')
+                    }),
+                    h('button', {
+                      type: 'button',
+                      className: 'cb-btn',
+                      'data-testid': 'cb-import-settings-btn',
+                      disabled: state.configBusy,
+                      onClick: function () { importInput.click(); },
+                      text: uiText(lang, '导入配置', 'Import')
+                    }),
+                    h('button', {
+                      type: 'button',
+                      className: 'cb-btn',
+                      'data-testid': 'cb-reset-btn',
+                      disabled: state.configBusy,
+                      onClick: function () {
+                        ctx.onResetSettings().then(function (d) {
+                          if (d) {
+                            state.settings = Object.assign({}, d);
+                            state.configFeedback = { tone: 'ok', text: uiText(lang, '已恢复全部默认设置', 'Restored default settings') };
+                            render();
+                          }
+                        });
+                      },
+                      text: uiText(lang, '恢复默认设置', 'Reset defaults')
+                    })
+                  ])
+                ])];
+              }
+            }
+          ]
+        },
+        {
+          id: 'system-about',
+          category: 'system',
+          title: uiText(lang, '关于与运行环境', 'About & runtime'),
+          items: [
+            {
+              id: 'about',
+              keywords: 'about version runtime threads codex beauty agy-powertools 关于 版本 运行环境',
+              render: function () {
+                var dash = state.dashboard || {};
+                var snap = (ctx.getSnapshot && ctx.getSnapshot()) || {};
+                var maxCtx = snap.contextWindow && snap.contextWindow.maxTokens
+                  ? fmtTokens(snap.contextWindow.maxTokens, state.settings.numberUnit || 'intl')
+                  : '-';
+                var sessions = dash.totals && dash.totals.sessions != null ? String(dash.totals.sessions) : '-';
+                return [
+                  mkGroupRow(
+                    'Codex Beauty v1.0.0',
+                    uiText(lang, '基于本地 CDP 与 WebGL 的非侵入式 Codex Desktop 视觉增强插件（灵感来自 WhiteBr1ck/agy-powertools）', 'Non-invasive CDP & WebGL UI enhancement plugin for OpenAI Codex Desktop (inspired by WhiteBr1ck/agy-powertools)'),
+                    h('span', { className: 'cb-badge cb-badge-primary', text: uiText(lang, '零依赖注入', 'Zero-dep overlay') })
+                  ),
+                  mkGroupRow(
+                    uiText(lang, '本地索引会话 / 上下文窗口上限', 'Indexed local threads / context limit'),
+                    dash.codexDir || '~/.codex',
+                    h('span', { className: 'cb-stat-v', text: sessions + ' threads · ' + maxCtx })
+                  )
+                ];
+              }
+            }
+          ]
+        }
+      ];
+
       var listHost = h('div', { className: 'cb-settings-content' });
       var tabBtns = {};
 
       function renderSettingsBody() {
         listHost.innerHTML = '';
         var q = (state.settingsSearch || '').trim().toLowerCase();
-        var filtered = items.filter(function (it) {
-          if (q) {
-            var txt = (it.keywords + ' ' + (it.node.textContent || '')).toLowerCase();
-            return txt.indexOf(q) !== -1;
+        var tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+
+        function matches(str) {
+          if (tokens.length === 0) return true;
+          var hay = String(str || '').toLowerCase();
+          return tokens.every(function (tk) { return hay.indexOf(tk) !== -1; });
+        }
+
+        Object.keys(tabBtns).forEach(function (cid) {
+          var isAct = !q && cid === state.settingsTab;
+          tabBtns[cid].setAttribute('data-active', isAct ? 'true' : 'false');
+          tabBtns[cid].setAttribute('aria-selected', isAct ? 'true' : 'false');
+          tabBtns[cid].tabIndex = cid === state.settingsTab ? 0 : -1;
+        });
+
+        var container = h('div', { className: 'cb-setting-section' });
+        var renderedCount = 0;
+
+        sections.forEach(function (sec) {
+          if (!q && sec.category !== state.settingsTab) return;
+          if (sec.custom) {
+            if (!q || matches(sec.keywords + ' ' + (sec.title || ''))) {
+              container.appendChild(sec.render());
+              renderedCount++;
+            }
+            return;
           }
-          return it.category === state.settingsTab;
+          var matchedRows = [];
+          sec.items.forEach(function (it) {
+            if (q) {
+              var nodes = it.render();
+              var nodeText = nodes.map(function (n) { return n.textContent || ''; }).join(' ');
+              if (!matches(it.keywords + ' ' + sec.title + ' ' + nodeText)) return;
+              nodes.forEach(function (n) { matchedRows.push(n); });
+            } else {
+              it.render().forEach(function (n) { matchedRows.push(n); });
+            }
+          });
+          if (matchedRows.length === 0) return;
+          renderedCount++;
+          var card = h('div', { className: 'cb-group-card' }, matchedRows);
+          if (!q && sec.bareInTab) {
+            container.appendChild(card);
+          } else {
+            container.appendChild(h('div', { className: 'cb-section-block' }, [
+              h('h3', { className: 'cb-section-heading', text: sec.title }),
+              card
+            ]));
+          }
         });
 
-        Object.keys(tabBtns).forEach(function (tid) {
-          var isAct = !q && tid === state.settingsTab;
-          tabBtns[tid].className = isAct ? 'cb-subtab-btn is-active' : 'cb-subtab-btn';
-        });
-
-        if (filtered.length === 0) {
-          listHost.appendChild(h('div', {
-            className: 'cb-card',
-            style: { textAlign: 'center', color: 'var(--cb-fg-muted)', padding: '24px 16px', fontSize: '12.5px' },
-            text: uiText(lang, '未找到匹配的设置项', 'No matching settings found')
-          }));
+        if (renderedCount === 0) {
+          listHost.appendChild(h('div', { className: 'cb-group-card cb-empty-state', 'data-testid': 'cb-settings-search-empty' }, [
+            h('div', { style: { fontWeight: 600, color: 'var(--cb-fg)' }, text: uiText(lang, '未找到匹配的设置项', 'No matching settings') }),
+            h('button', {
+              type: 'button',
+              className: 'cb-btn',
+              onClick: function () {
+                state.settingsSearch = '';
+                searchInput.value = '';
+                renderSettingsBody();
+              },
+              text: uiText(lang, '清除搜索', 'Clear search')
+            })
+          ]));
           return;
         }
 
-        var sec = h('div', { className: 'cb-setting-section' });
-        filtered.forEach(function (it) {
-          sec.appendChild(it.node);
-        });
-        listHost.appendChild(sec);
+        listHost.appendChild(container);
       }
+
+      state.rerenderSettingsBody = renderSettingsBody;
+
+      function activateCat(cid) {
+        if (SETTINGS_CATS.indexOf(cid) === -1) return;
+        state.settingsTab = cid;
+        saveKey(SETTINGS_CAT_KEY, cid);
+        state.settingsSearch = '';
+        searchInput.value = '';
+        listHost.scrollTop = 0;
+        renderSettingsBody();
+      }
+
+      function onCatKeydown(ev, idx) {
+        var nextIdx = idx;
+        if (ev.key === 'ArrowRight') nextIdx = (idx + 1) % subTabs.length;
+        else if (ev.key === 'ArrowLeft') nextIdx = (idx - 1 + subTabs.length) % subTabs.length;
+        else if (ev.key === 'Home') nextIdx = 0;
+        else if (ev.key === 'End') nextIdx = subTabs.length - 1;
+        else return;
+        ev.preventDefault();
+        var nextId = subTabs[nextIdx].id;
+        activateCat(nextId);
+        if (tabBtns[nextId]) tabBtns[nextId].focus();
+      }
+
+      var searchClearBtn = h('button', {
+        type: 'button',
+        className: 'cb-search-clear-btn',
+        'data-testid': 'cb-settings-search-clear',
+        style: { display: state.settingsSearch ? 'inline-flex' : 'none' },
+        title: uiText(lang, '清除搜索', 'Clear search'),
+        text: '×',
+        onClick: function () {
+          state.settingsSearch = '';
+          searchInput.value = '';
+          searchClearBtn.style.display = 'none';
+          renderSettingsBody();
+          searchInput.focus();
+        }
+      });
 
       var searchInput = h('input', {
         type: 'search',
-        className: 'cb-search-input',
+        className: 'cb-search-input-inner',
         'data-testid': 'cb-settings-search',
-        placeholder: uiText(lang, '搜索设置项…', 'Search settings…')
+        placeholder: uiText(lang, '搜索设置…', 'Search settings…')
       });
       searchInput.value = state.settingsSearch || '';
       searchInput.addEventListener('input', function () {
         state.settingsSearch = searchInput.value;
+        searchClearBtn.style.display = state.settingsSearch ? 'inline-flex' : 'none';
         renderSettingsBody();
       });
 
-      var tabsWrap = h('div', { className: 'cb-subtabs' }, subTabs.map(function (t) {
+      var searchIcon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      searchIcon.setAttribute('width', '14');
+      searchIcon.setAttribute('height', '14');
+      searchIcon.setAttribute('viewBox', '0 0 24 24');
+      searchIcon.setAttribute('fill', 'none');
+      searchIcon.setAttribute('stroke', 'currentColor');
+      searchIcon.setAttribute('stroke-width', '2');
+      searchIcon.setAttribute('aria-hidden', 'true');
+      var sc = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+      sc.setAttribute('cx', '11'); sc.setAttribute('cy', '11'); sc.setAttribute('r', '7');
+      var sp = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      sp.setAttribute('d', 'm20 20-3.5-3.5');
+      searchIcon.appendChild(sc);
+      searchIcon.appendChild(sp);
+
+      var searchWrap = h('div', { className: 'cb-search-wrap' }, [searchIcon, searchInput, searchClearBtn]);
+
+      var tabsNav = h('nav', {
+        className: 'cb-page-tabs cb-settings-tabs',
+        role: 'tablist',
+        'data-testid': 'cb-settings-categories'
+      }, subTabs.map(function (t, idx) {
         var btn = h('button', {
           type: 'button',
-          className: state.settingsTab === t.id ? 'cb-subtab-btn is-active' : 'cb-subtab-btn',
+          className: 'cb-page-tab',
+          role: 'tab',
           'data-testid': 'cb-subtab-' + t.id,
-          onClick: function () {
-            state.settingsTab = t.id;
-            state.settingsSearch = '';
-            searchInput.value = '';
-            renderSettingsBody();
-          },
+          'data-active': !state.settingsSearch && state.settingsTab === t.id ? 'true' : 'false',
+          onClick: function () { activateCat(t.id); },
+          onKeydown: function (ev) { onCatKeydown(ev, idx); },
           text: t.label
         });
         tabBtns[t.id] = btn;
         return btn;
       }));
 
-      body.appendChild(h('div', { className: 'cb-subtabs-bar' }, [tabsWrap, searchInput]));
+      body.appendChild(h('div', { className: 'cb-settings-nav' }, [tabsNav, searchWrap]));
       body.appendChild(listHost);
       renderSettingsBody();
     }
 
+    var dashboardRequest = 0;
+    function isUsageTab(tab) {
+      return tab === 'overview' || tab === 'requests' || tab === 'errors';
+    }
+
     function triggerLoad(force) {
       if (!ctx.loadDashboard) return;
+      var request = ++dashboardRequest;
+      var tab = state.tab;
+      var usage = isUsageTab(tab) ? Object.assign({}, state.usageQuery, {
+        view: tab,
+        status: tab === 'requests' ? state.usageQuery.status : '',
+        day: tab === 'overview' ? '' : state.usageQuery.day,
+        search: tab === 'overview' ? '' : state.usageQuery.search
+      }) : undefined;
       state.error = '';
-      if (!state.dashboard) state.loading = true;
-      else state.refreshing = true;
+      state.loading = !state.dashboard || Boolean(usage && !state.usage);
+      state.refreshing = true;
       render();
-      ctx.loadDashboard({ force: Boolean(force) }).then(function (dash) {
-        if (closed || !page.isConnected) return;
+      ctx.loadDashboard({ force: Boolean(force), usage: usage }).then(function (dash) {
+        if (closed || !page.isConnected || request !== dashboardRequest) return;
         state.loading = false;
         state.refreshing = false;
-        if (dash) state.dashboard = dash;
-        else if (!state.dashboard) state.error = 'empty';
+        if (dash) {
+          state.dashboard = dash;
+          if (usage && dash.usage) {
+            state.usage = dash.usage;
+            state.usageQuery.model = dash.usage.model;
+            state.usageQuery.project = dash.usage.project;
+          } else if (usage) state.error = 'empty';
+        } else state.error = 'empty';
         render();
       }).catch(function (err) {
-        if (closed || !page.isConnected) return;
+        if (closed || !page.isConnected || request !== dashboardRequest) return;
         state.loading = false;
         state.refreshing = false;
         state.error = (err && err.message) || 'error';
@@ -1372,11 +1748,17 @@
     }
 
     function switchOuterTab(nextTab) {
-      var resolved = nextTab === 'settings' || nextTab === 'quota' ? nextTab : 'overview';
+      var resolved = OUTER_TABS.indexOf(nextTab) !== -1 ? nextTab : 'overview';
       if (state.tab === resolved) return;
       state.tab = resolved;
-      render();
-      if (resolved === 'quota' && ctx.onQuotaOpen) ctx.onQuotaOpen();
+      saveKey(PAGE_TAB_KEY, resolved);
+      if (isUsageTab(resolved)) {
+        state.usage = null;
+        triggerLoad(false);
+      } else {
+        render();
+        if (resolved === 'quota' && ctx.onQuotaOpen) ctx.onQuotaOpen();
+      }
     }
 
     function render() {
@@ -1389,6 +1771,15 @@
       var activeTestId = activeEl && activeEl.getAttribute ? activeEl.getAttribute('data-testid') : '';
       var lang = state.settings.language || 'en';
 
+      var outerTabDefs = [
+        { id: 'overview', label: uiText(lang, '概览', 'Overview') },
+        { id: 'requests', label: uiText(lang, '请求事件', 'Requests') },
+        { id: 'errors', label: uiText(lang, '错误事件', 'Errors') },
+        { id: 'quota', label: uiText(lang, '额度', 'Quota') },
+        { id: 'pricing', label: uiText(lang, '价格', 'Pricing') },
+        { id: 'settings', label: uiText(lang, '设置', 'Settings') }
+      ];
+
       page.innerHTML = '';
       var headerWrap = h('div', { className: 'cb-page-header-wrap' }, [
         h('div', { className: 'cb-page-header' }, [
@@ -1397,33 +1788,18 @@
             h('h1', { className: 'cb-page-title', text: 'Codex Beauty' })
           ]),
           h('div', { className: 'cb-page-toolbar' }, [
-            h('div', { className: 'cb-page-tabs' }, [
-              h('button', {
+            h('div', { className: 'cb-page-tabs', role: 'tablist' }, outerTabDefs.map(function (td) {
+              return h('button', {
                 type: 'button',
                 className: 'cb-page-tab',
-                'data-testid': 'cb-tab-overview',
-                'data-active': state.tab === 'overview' ? 'true' : 'false',
-                onClick: function () { switchOuterTab('overview'); },
-                text: uiText(lang, '用量概览', 'Usage Overview')
-              }),
-              h('button', {
-                type: 'button',
-                className: 'cb-page-tab',
-                'data-testid': 'cb-tab-quota',
-                'data-active': state.tab === 'quota' ? 'true' : 'false',
-                onClick: function () { switchOuterTab('quota'); },
-                text: uiText(lang, '额度', 'Quota')
-              }),
-              h('button', {
-                type: 'button',
-                className: 'cb-page-tab',
-                'data-testid': 'cb-tab-settings',
-                'data-active': state.tab === 'settings' ? 'true' : 'false',
-                onClick: function () { switchOuterTab('settings'); },
-                text: uiText(lang, '外观与设置', 'Appearance & Settings')
-              })
-            ]),
-            state.tab === 'overview' && ctx.loadDashboard && h('button', {
+                role: 'tab',
+                'data-testid': 'cb-tab-' + td.id,
+                'data-active': state.tab === td.id ? 'true' : 'false',
+                onClick: function () { switchOuterTab(td.id); },
+                text: td.label
+              });
+            })),
+            (isUsageTab(state.tab) || state.tab === 'pricing') && ctx.loadDashboard && h('button', {
               type: 'button',
               className: 'cb-btn',
               style: { minWidth: '72px', height: '30px' },
@@ -1444,19 +1820,41 @@
       page.appendChild(headerWrap);
 
       var scrollEl = null;
-      if (state.tab !== 'settings') {
-        var content = h('div', { className: 'cb-page-content' });
-        var inner = h('div', { className: 'cb-page-inner' });
-        if (state.tab === 'quota') renderQuotaTab(inner);
-        else renderOverview(inner);
-        content.appendChild(inner);
-        page.appendChild(content);
-        scrollEl = content;
-      } else {
+      if (state.tab === 'settings') {
         var body = h('div', { className: 'cb-page-body-settings' });
         renderSettings(body);
         page.appendChild(body);
         scrollEl = body.querySelector('.cb-settings-content');
+      } else {
+        var content = h('div', { className: 'cb-page-content' });
+        var inner = h('div', { className: 'cb-page-inner' });
+        if (isUsageTab(state.tab)) {
+          var usageQuery = Object.assign({}, state.usageQuery, { view: state.tab });
+          if (state.tab === 'overview') usageQuery.day = '';
+          CB.renderUsageOverview(inner, {
+            data: state.usage, query: usageQuery, display: state.usageDisplay,
+            settings: state.settings, loading: state.loading, error: state.error,
+            queryChange: function (patch) {
+              if (USAGE_RANGES.indexOf(patch.range) !== -1) saveKey(USAGE_RANGE_KEY, patch.range);
+              Object.assign(state.usageQuery, patch);
+              state.usage = null;
+              if (patch.range === 'custom' && (!state.usageQuery.start || !state.usageQuery.end)) render();
+              else triggerLoad(false);
+            },
+            displayChange: function (key, value) { state.usageDisplay[key] = value; render(); },
+            drill: function (patch) {
+              Object.assign(state.usageQuery, { page: 1, day: '', status: '', search: '' }, patch);
+              var tab = patch.view || 'requests';
+              if (tab === state.tab) triggerLoad(false);
+              else switchOuterTab(tab);
+            }
+          });
+        }
+        else if (state.tab === 'quota') renderQuotaTab(inner);
+        else if (state.tab === 'pricing') renderPricingTab(inner);
+        content.appendChild(inner);
+        page.appendChild(content);
+        scrollEl = content;
       }
 
       if (scrollEl) {
